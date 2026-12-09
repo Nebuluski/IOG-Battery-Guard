@@ -17,7 +17,12 @@ DEV = "abc123"
 
 def test_render_substitutes_device_everywhere():
     autos = mod.render(mod.SRC.read_text(encoding="utf-8"), DEV)
-    assert [a["id"] for a in autos] == ["iog_battery_guard", "iog_offwindow_charge"]
+    assert [a["id"] for a in autos] == [
+        "iog_battery_guard",
+        "iog_offwindow_charge",
+        "iog_night_charge_watchdog",
+        "iog_night_charge_morning_check",
+    ]
     text = str(autos)
     assert "<octopus_device>" not in text
     assert f"binary_sensor.octopus_energy_{DEV}_intelligent_dispatching" in text
@@ -70,6 +75,8 @@ def test_push_posts_each_then_reloads_and_hides_token(monkeypatch, tmp_path, cap
     assert [c[1] for c in calls] == [
         "/api/config/automation/config/iog_battery_guard",
         "/api/config/automation/config/iog_offwindow_charge",
+        "/api/config/automation/config/iog_night_charge_watchdog",
+        "/api/config/automation/config/iog_night_charge_morning_check",
         "/api/services/automation/reload",
     ]
     assert calls[0][0] == "http://ha:8123"

@@ -1,0 +1,8 @@
+iog_night_start_soc:
+  name: IOG night start SOC
+  icon: mdi:battery-clock
+  min: 0
+  max: 100
+  step: 1
+  unit_of_measurement: "%"
+  mode: box

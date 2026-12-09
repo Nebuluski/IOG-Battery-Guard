@@ -51,7 +51,12 @@ def find_mins_template(off):
 
 
 def test_both_automations_present(autos):
-    assert set(autos) == {"iog_battery_guard", "iog_offwindow_charge"}
+    assert set(autos) == {
+        "iog_battery_guard",
+        "iog_offwindow_charge",
+        "iog_night_charge_watchdog",
+        "iog_night_charge_morning_check",
+    }
 
 
 def test_guard_never_touches_force(autos):
