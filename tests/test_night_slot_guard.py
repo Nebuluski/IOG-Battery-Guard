@@ -106,8 +106,13 @@ def test_restore_runs_before_any_rearm_and_after_the_stop_block(autos):
     off = autos["iog_offwindow_charge"]
     seq = off["actions"][0]["then"][0]["repeat"]["sequence"]
     assert "if" in seq[0] and "choose" in seq[1]
-    # the same step (YAML alias) runs after the stop block, before "dispatch over"
-    assert off["actions"][2] is seq[0]
+    # the same step (YAML alias) runs in the stop block and after the loop only
+    stop_then = off["actions"][1]["then"]
+    assert stop_then[-1] is seq[0] and stop_then[-2] == {"delay": "00:00:45"}
+    run_then = off["actions"][0]["then"]
+    assert run_then[-1] is seq[0] and run_then[-2] == {"delay": "00:00:45"}
+    # never an unconditional trailing restore (not every 5 minutes, 24/7)
+    assert all(a is not seq[0] for a in off["actions"])
 
 
 def test_restore_writes_only_what_differs_and_waits(autos):
@@ -166,7 +171,7 @@ def test_watchdog_triggers(autos):
     trig = w["triggers"]
     assert {"trigger": "time", "at": "23:00:00", "id": "check"} in trig
     assert {"trigger": "time", "at": "23:20:00", "id": "check"} in trig
-    assert {"trigger": "homeassistant", "event": "start", "id": "check"} in trig
+    assert {"trigger": "homeassistant", "event": "start", "id": "check_start"} in trig
     assert {"trigger": "time", "at": "23:30:00", "id": "snapshot"} in trig
     assert w["variables"] == NIGHT
     assert w["mode"] == "single"
@@ -284,3 +289,86 @@ def test_helper_is_created_by_the_card_script():
 
 def test_automation_file_has_lf_endings():
     assert b"\r" not in PATH.read_bytes()
+
+
+# ---- review fixes (IOG-26) -------------------------------------------------------------
+
+
+def test_delay_before_rearm_after_a_force_ends(autos):
+    seq = autos["iog_offwindow_charge"]["actions"][0]["then"][0]["repeat"]["sequence"]
+    last = seq[-1]  # "our force ended" branch: wait 45 s, next pass re-reads slot 1
+    assert {"delay": "00:00:45"} in last["then"]
+    # the next pass restores first and the re-arm still needs the night slot
+    assert "if" in seq[0] and "choose" in seq[1]
+
+
+def test_user_stop_still_cleared_on_the_off_window_path(autos):
+    last = autos["iog_offwindow_charge"]["actions"][-1]
+    assert last["then"][0]["target"]["entity_id"] == "input_boolean.iog_offwindow_user_stop"
+
+
+def test_every_slot_write_continues_on_error(autos):
+    n = 0
+    for name in ("iog_offwindow_charge", "iog_night_charge_watchdog"):
+        for d in walk(autos[name]["actions"]):
+            if d.get("action") in ("time.set_value", "number.set_value", "switch.turn_on"):
+                n += 1
+                assert d["continue_on_error"] is True
+    assert n >= 7  # restore step (alias walked 3x) + watchdog
+
+
+def fix_vars(autos, states, trig_id):
+    seq = check_branch(autos)["sequence"]
+    var_step = [s for s in seq if isinstance(s, dict) and "still_wrong" in s.get("variables", {})]
+    assert len(var_step) == 1
+    extra = {"trigger": {"id": trig_id}, "was": "slot 05:30:00-06:00:00"}
+    for name, tpl in var_step[0]["variables"].items():
+        extra[name] = ev(tpl, states, extra)
+    return extra
+
+
+def test_watchdog_reads_back_after_writes(autos):
+    seq = check_branch(autos)["sequence"]
+    i_wait = next(i for i, s in enumerate(seq) if "wait_template" in s)
+    i_var = next(i for i, s in enumerate(seq) if "still_wrong" in s.get("variables", {}))
+    writes = [
+        i
+        for i, s in enumerate(seq)
+        if json.dumps(s).count("set_value") or "switch" in json.dumps(s)
+    ]
+    assert max(w for w in writes if w < i_wait) < i_wait < i_var
+    assert seq[i_wait]["timeout"] == "00:01:00" and seq[i_wait]["continue_on_timeout"] is True
+
+
+def test_watchdog_says_could_not_fix_when_still_wrong(autos):
+    bad = with_(START="05:30:00", END="06:00:00")
+    v = fix_vars(autos, bad, "check")
+    assert v["still_wrong"] is True
+    assert "could NOT fix the night slot" in v["notify_message"]
+    assert "COULD" not in v["notify_title"] and "NOT fix" in v["notify_title"]
+    assert "fixed the night charge" not in v["notify_message"]
+
+
+def test_watchdog_says_fixed_when_read_back_is_right(autos):
+    v = fix_vars(autos, GOOD, "check")
+    assert v["still_wrong"] is False
+    assert v["notify_title"] == "IOG night charge fixed"
+    assert "fixed the night charge setup" in v["notify_message"]
+
+
+@pytest.mark.parametrize(
+    "trig,has,hasnt",
+    [
+        ("check", "before 23:30:00", "after HA restart"),
+        ("check_start", "after HA restart", "before 23:30:00"),
+    ],
+)
+def test_watchdog_message_matches_trigger(autos, trig, has, hasnt):
+    for states in (GOOD, with_(START="00:00:00")):
+        msg = fix_vars(autos, states, trig)["notify_message"]
+        assert has in msg and hasnt not in msg
+
+
+def test_watchdog_check_branch_takes_both_check_ids(autos):
+    cond = check_branch(autos)["conditions"][0]
+    assert cond == {"condition": "trigger", "id": ["check", "check_start"]}
