@@ -585,11 +585,6 @@
                   data:
                     title: "{{ notify_title }}"
                     message: "{{ notify_message }}"
-                - action: notify.mobile_app_linden_s_ipad_2
-                  continue_on_error: true
-                  data:
-                    title: "{{ notify_title }}"
-                    message: "{{ notify_message }}"
 
 - alias: "IOG night charge morning check"
   id: iog_night_charge_morning_check

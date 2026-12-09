@@ -258,7 +258,6 @@ def test_notify_reaches_persistent_and_every_mobile_app(autos):
         "notify.mobile_app_tonys_iphone_16e",
         "notify.mobile_app_tonys_iphone_se",
         "notify.mobile_app_tonys_ipad_pro_2",
-        "notify.mobile_app_linden_s_ipad_2",
     }
     for a in wd["sequence"][1:]:
         assert a["continue_on_error"] is True  # a removed device must not stop the rest
