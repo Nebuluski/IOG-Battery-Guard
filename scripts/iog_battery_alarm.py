@@ -20,7 +20,7 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-DEFAULT_URL = "http://homeassistant.lab.webber-family.org.uk:8123"
+DEFAULT_URL = "http://ha.lab.webber-family.org.uk:8123"
 DEFAULT_NOTIFY = "/opt/svc-jobs01/shared/notify-owner.ps1"
 GUIDE_URL = "https://github.com/Nebuluski/IOG-Battery-Guard/blob/main/docs/setup-guide.md"
 PFX = "givtcp_sd2145g043_"
