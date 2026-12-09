@@ -35,6 +35,7 @@ class Fake:
         self.status = 200
         self.delay = 0.0
         self.raw = None
+        self.raw_history = None
         self.auth = []
 
 
@@ -63,6 +64,8 @@ def ha(monkeypatch):
                         for k, v in fake.states.items()
                     ]
                 ).encode()
+            elif self.path.startswith("/api/history/period") and fake.raw_history is not None:
+                body = fake.raw_history
             elif self.path.startswith("/api/history/period"):
                 data = [[{"entity_id": mod.E_SOC, "state": fake.history}]] if fake.history else []
                 body = json.dumps(data).encode()
@@ -317,3 +320,31 @@ def test_window_across_clock_changes():
     assert start == datetime(2026, 10, 24, 22, 30, tzinfo=utc)
     start, _ = mod.window_2330_utc(datetime(2026, 10, 26, 5, 50, tzinfo=utc))
     assert start == datetime(2026, 10, 25, 23, 30, tzinfo=utc)
+
+
+@pytest.mark.parametrize("raw", [b"{}", b"[5]", b"[[5]]", b"[[null]]", b'[["x"]]', b'"s"'])
+def test_odd_history_shapes_are_read_error(ha, notify, raw):
+    ha.raw_history = raw
+    assert mod.run("morning") == 2
+    assert "cannot read Home Assistant" in notify.read_text()
+
+
+def test_incomplete_read_is_read_error(monkeypatch):
+    import http.client
+
+    def boom(*a, **k):
+        raise http.client.IncompleteRead(b"part")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    with pytest.raises(mod.ReadError):
+        mod.get_states("http://x", "t")
+
+
+def test_incomplete_read_exit_code(ha, notify, monkeypatch):
+    import http.client
+
+    def boom(*a, **k):
+        raise http.client.RemoteDisconnected("gone")
+
+    monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
+    assert mod.run("night") == 2

@@ -8,6 +8,7 @@ Exit codes: 0 = OK, 1 = fault found, 2 = config or read error.
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import subprocess
@@ -50,7 +51,7 @@ def _get(base: str, token: str, path: str):
             return json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         raise ReadError(f"HTTP {exc.code} from Home Assistant for {path.split('?')[0]}") from exc
-    except (urllib.error.URLError, OSError, TimeoutError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, TimeoutError) as exc:
         raise ReadError(f"cannot reach Home Assistant: {exc}") from exc
     except ValueError as exc:
         raise ReadError(f"bad JSON from Home Assistant for {path.split('?')[0]}") from exc
@@ -124,8 +125,12 @@ def history_soc_at_2330(base: str, token: str, now: datetime) -> float | None:
     )
     path = "/api/history/period/" + urllib.parse.quote(start.isoformat()) + "?" + q
     data = _get(base, token, path)
-    if not isinstance(data, list) or not data or not isinstance(data[0], list) or not data[0]:
+    if not isinstance(data, list):
+        raise ReadError("bad JSON from Home Assistant: history is not a list")
+    if not data or data[0] == []:
         return None
+    if not isinstance(data[0], list) or not isinstance(data[0][0], dict):
+        raise ReadError("bad JSON from Home Assistant: odd history row")
     return _num(data[0][0].get("state"))
 
 
