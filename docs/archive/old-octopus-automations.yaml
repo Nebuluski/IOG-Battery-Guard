@@ -1,0 +1,90 @@
+# Archived 09-12-26 (IOG-27): three old Octopus automations removed from Home Assistant.
+# They were superseded by the IOG Battery Guard automations. Owner approved delete on 09-12-26.
+# Config ids are the keys below.
+'1741296916169':
+  id: '1741296916169'
+  alias: Cheap Electricity - Available
+  description: ''
+  triggers:
+  - trigger: state
+    entity_id:
+    - binary_sensor.octopus_energy_a_17f9fdc2_intelligent_dispatching
+    from: null
+    to: 'on'
+  conditions:
+  - condition: state
+    entity_id: sensor.myenergi_zappi_16103438_plug_status
+    attribute: integration
+    state: charging
+    for:
+      hours: 0
+      minutes: 0
+      seconds: 30
+  - condition: and
+    conditions:
+    - condition: time
+      after: 05:30:00
+      before: '23:30:00'
+      weekday:
+      - sun
+      - mon
+      - tue
+      - wed
+      - thu
+      - fri
+      - sat
+  actions:
+  - type: turn_on
+    device_id: 328b9898284e89ab8b0a5392c05a9c84
+    entity_id: c09189710a9f07eeef18465a1fd6a063
+    domain: light
+    brightness_pct: 50
+    flash: short
+  - device_id: 4d551814c57f1fc71ec76278b4087480
+    domain: select
+    entity_id: 1a014b5add255c34f2a6bd3f7171021e
+    type: select_option
+    option: Eco (Paused)
+  mode: single
+'1741297038724':
+  id: '1741297038724'
+  alias: Cheap Electricity - Not Available
+  description: ''
+  triggers:
+  - trigger: state
+    entity_id:
+    - binary_sensor.octopus_energy_a_17f9fdc2_intelligent_dispatching
+    from: null
+    to: 'off'
+  conditions: []
+  actions:
+  - type: turn_off
+    device_id: 328b9898284e89ab8b0a5392c05a9c84
+    entity_id: c09189710a9f07eeef18465a1fd6a063
+    domain: light
+  - type: turn_on
+    device_id: 4d551814c57f1fc71ec76278b4087480
+    entity_id: 2fdb1758618e82d9b68b9198eac262ca
+    domain: switch
+  mode: single
+'1750517714728':
+  id: '1750517714728'
+  alias: IO low rate change inverter mode
+  description: ''
+  triggers:
+  - trigger: state
+    entity_id:
+    - binary_sensor.octopus_energy_a_17f9fdc2_intelligent_dispatching
+    attribute: current_start
+    for:
+      hours: 0
+      minutes: 0
+      seconds: 30
+    id: IO low rate on
+  conditions: []
+  actions:
+  - type: turn_on
+    device_id: 4d551814c57f1fc71ec76278b4087480
+    entity_id: 2fdb1758618e82d9b68b9198eac262ca
+    domain: switch
+  mode: single
