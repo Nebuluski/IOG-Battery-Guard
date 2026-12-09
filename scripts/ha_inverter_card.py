@@ -23,6 +23,7 @@ ENV = ROOT / ".env"
 BACKUPS = ROOT / "ha" / "backups"
 MARK = "Inverter controls"
 BOOL_HELPERS = ("iog_offwindow_owned", "iog_offwindow_user_stop")
+NUM_HELPERS = ("iog_night_start_soc",)  # IOG-26: SOC at 23:30, read by the morning check
 SCRIPT_IDS = ("iog_force_charge", "iog_force_export", "iog_force_stop")
 P = "givtcp_sd2145g043"
 FC, FE = f"select.{P}_force_charge", f"select.{P}_force_export"
@@ -166,6 +167,21 @@ def main(argv):
             f"helper {bid}: created"
             if r.get("success")
             else f"helper {bid}: FAILED {r.get('error')}"
+        )
+        ok = ok and bool(r.get("success"))
+
+    # 1c. input_numbers the night charge check (IOG-26) keeps its state in
+    numbers = ha.call({"type": "input_number/list"}).get("result") or []
+    for nid in NUM_HELPERS:
+        nh = load_yaml(f"helpers/input_number_{nid}.yaml")[nid]
+        if any(h.get("id") == nid or h.get("name") == nh["name"] for h in numbers):
+            print(f"helper {nid}: exists (left as is)")
+            continue
+        r = ha.call({"type": "input_number/create", **nh})
+        print(
+            f"helper {nid}: created"
+            if r.get("success")
+            else f"helper {nid}: FAILED {r.get('error')}"
         )
         ok = ok and bool(r.get("success"))
 

@@ -173,6 +173,14 @@
   mode: single
   max_exceeded: silent
 
+  # IOG-26, ADR 0004: the night charge setup, named once. GivTCP saves the slot
+  # as "previous" before a force and puts it back after. These values are what
+  # the automation writes back after every force.
+  variables:
+    night_start: "23:30:00"
+    night_end: "05:30:00"
+    night_target: 92
+
   triggers:
     - trigger: state
       entity_id: binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching
@@ -230,11 +238,85 @@
               # Same SMART gate each pass (YAML alias): a boost stops the re-arm.
               - *iog_smart_gate
             sequence:
+              # IOG-26: put the night slot back BEFORE any (re-)arm.
+              - &iog_restore_night
+                if:
+                  - condition: template
+                    value_template: >-
+                      {{ states('select.givtcp_sd2145g043_force_charge') in ['Normal', 'Cancel']
+                         and states('time.givtcp_sd2145g043_charge_start_time_slot_1') not in ['unknown', 'unavailable']
+                         and states('time.givtcp_sd2145g043_charge_end_time_slot_1') not in ['unknown', 'unavailable']
+                         and is_number(states('number.givtcp_sd2145g043_target_soc'))
+                         and (states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start
+                              or states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end
+                              or states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0)) }}
+                then:
+                  - if:
+                      - condition: template
+                        value_template: "{{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start }}"
+                    then:
+                      - action: time.set_value
+                        continue_on_error: true
+                        target:
+                          entity_id: time.givtcp_sd2145g043_charge_start_time_slot_1
+                        data:
+                          time: "{{ night_start }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end }}"
+                    then:
+                      - action: time.set_value
+                        continue_on_error: true
+                        target:
+                          entity_id: time.givtcp_sd2145g043_charge_end_time_slot_1
+                        data:
+                          time: "{{ night_end }}"
+                  - if:
+                      - condition: template
+                        value_template: "{{ states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0) }}"
+                    then:
+                      - action: number.set_value
+                        continue_on_error: true
+                        target:
+                          entity_id: number.givtcp_sd2145g043_target_soc
+                        data:
+                          value: "{{ night_target }}"
+                  # Never re-arm a force until slot 1 reads the night window again.
+                  - wait_template: >-
+                      {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') == night_start
+                         and states('time.givtcp_sd2145g043_charge_end_time_slot_1') == night_end }}
+                    timeout: "00:02:00"
+                    continue_on_timeout: true
+                  - if:
+                      - condition: template
+                        value_template: >-
+                          {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start
+                             or states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end }}
+                    then:
+                      - action: persistent_notification.create
+                        data:
+                          notification_id: iog_night_slot
+                          title: "IOG night charge"
+                          message: >-
+                            Charge slot 1 is {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') }}-{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') }},
+                            not the night window {{ night_start }}-{{ night_end }}. Force charge stays off until it is right.
+                    else:
+                      - action: persistent_notification.dismiss
+                        data:
+                          notification_id: iog_night_slot
+                      - action: logbook.log
+                        data:
+                          name: IOG Off-window charge
+                          message: "night charge slot restored ({{ night_start }}-{{ night_end }}, target {{ night_target }}%)"
               - choose:
-                  # START / RE-ARM: no force runs now.
+                  # START / RE-ARM: no force runs now AND slot 1 is the night window.
                   - conditions:
                       - condition: template
                         value_template: "{{ states('select.givtcp_sd2145g043_force_charge') in ['Normal', 'Cancel'] }}"
+                      - condition: template
+                        value_template: >-
+                          {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') == night_start
+                             and states('time.givtcp_sd2145g043_charge_end_time_slot_1') == night_end }}
                     sequence:
                       - variables:
                           mins: >-
@@ -326,6 +408,12 @@
                   - action: input_boolean.turn_off
                     target:
                       entity_id: input_boolean.iog_offwindow_owned
+                  # IOG-26: let GivTCP finish its own slot restore (45 s). The next
+                  # pass then re-reads slot 1 BEFORE it may re-arm.
+                  - delay: "00:00:45"
+        # IOG-26: our loop ended (a force may just have ended): put the night slot back.
+        - delay: "00:00:45"
+        - *iog_restore_night
     # STOP: dispatch ended or the cheap window started; cancel only our own force.
     - if:
         - condition: state
@@ -351,6 +439,10 @@
         - action: input_boolean.turn_off
           target:
             entity_id: input_boolean.iog_offwindow_owned
+        # IOG-26: OUR force just ended: wait 45 s, then put the night slot back.
+        # This runs only when we owned a force, not on every 5-minute pass.
+        - delay: "00:00:45"
+        - *iog_restore_night
     # Dispatch over: the owner stop is forgotten.
     - if:
         - condition: state
@@ -360,3 +452,203 @@
         - action: input_boolean.turn_off
           target:
             entity_id: input_boolean.iog_offwindow_user_stop
+
+# =============================================================================
+# IOG night charge watchdog + morning check (IOG-26, ADR 0004)
+# =============================================================================
+# WHAT IT DOES
+#   A GivTCP timed force charge saves charge slot 1 as "previous" and puts it
+#   back at the end. If a second force starts at once, GivTCP saves the TEMP slot
+#   as "previous", so slot 1 stays wrong and the battery misses the night charge.
+#   - Watchdog (23:00, 23:20, HA start): force NOT running and slot 1 is not the
+#     night window, or the charge schedule is off, or target SOC is wrong -> set
+#     them right and notify "fixed". No write when all is right.
+#   - At 23:30 the watchdog stores the SOC in input_number.iog_night_start_soc.
+#   - Morning check (05:45): SOC < 80 and gain < 20 points since 23:30 -> notify
+#     "battery did not charge last night".
+#   - A value that is unknown/unavailable means: do nothing, write nothing.
+#   - Notify: persistent notification + every mobile_app device found in HA.
+# -----------------------------------------------------------------------------
+
+- alias: "IOG night charge watchdog"
+  id: iog_night_charge_watchdog
+  description: >-
+    Before the 23:30 cheap window: put charge slot 1, the charge schedule switch
+    and target SOC back to the night setup if they are wrong, and notify. At 23:30
+    store the SOC for the morning check.
+  mode: single
+  max_exceeded: silent
+
+  variables:
+    night_start: "23:30:00"
+    night_end: "05:30:00"
+    night_target: 92
+
+  triggers:
+    - trigger: time
+      at: "23:00:00"
+      id: check
+    - trigger: time
+      at: "23:20:00"
+      id: check
+    - trigger: homeassistant
+      event: start
+      id: check_start
+    - trigger: time
+      at: "23:30:00"
+      id: snapshot
+
+  actions:
+    - choose:
+        # SNAPSHOT: remember the SOC at the start of the cheap window.
+        - conditions:
+            - condition: trigger
+              id: snapshot
+            - condition: template
+              value_template: "{{ is_number(states('sensor.givtcp_sd2145g043_soc')) }}"
+          sequence:
+            - action: input_number.set_value
+              target:
+                entity_id: input_number.iog_night_start_soc
+              data:
+                value: "{{ states('sensor.givtcp_sd2145g043_soc') | float(0) }}"
+        # CHECK: force NOT running, every value known, and something is wrong.
+        - conditions:
+            - condition: trigger
+              id: [check, check_start]
+            - condition: template
+              value_template: >-
+                {{ states('select.givtcp_sd2145g043_force_charge') in ['Normal', 'Cancel']
+                   and states('time.givtcp_sd2145g043_charge_start_time_slot_1') not in ['unknown', 'unavailable']
+                   and states('time.givtcp_sd2145g043_charge_end_time_slot_1') not in ['unknown', 'unavailable']
+                   and states('switch.givtcp_sd2145g043_enable_charge_schedule') in ['on', 'off']
+                   and is_number(states('number.givtcp_sd2145g043_target_soc'))
+                   and (states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start
+                        or states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end
+                        or states('switch.givtcp_sd2145g043_enable_charge_schedule') == 'off'
+                        or states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0)) }}
+          sequence:
+            - variables:
+                was: >-
+                  slot {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') }}-{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') }},
+                  schedule {{ states('switch.givtcp_sd2145g043_enable_charge_schedule') }},
+                  target {{ states('number.givtcp_sd2145g043_target_soc') }}
+            - if:
+                - condition: template
+                  value_template: "{{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start }}"
+              then:
+                - action: time.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: time.givtcp_sd2145g043_charge_start_time_slot_1
+                  data:
+                    time: "{{ night_start }}"
+            - if:
+                - condition: template
+                  value_template: "{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end }}"
+              then:
+                - action: time.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: time.givtcp_sd2145g043_charge_end_time_slot_1
+                  data:
+                    time: "{{ night_end }}"
+            - if:
+                - condition: state
+                  entity_id: switch.givtcp_sd2145g043_enable_charge_schedule
+                  state: "off"
+              then:
+                - action: switch.turn_on
+                  continue_on_error: true
+                  target:
+                    entity_id: switch.givtcp_sd2145g043_enable_charge_schedule
+            - if:
+                - condition: template
+                  value_template: "{{ states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0) }}"
+              then:
+                - action: number.set_value
+                  continue_on_error: true
+                  target:
+                    entity_id: number.givtcp_sd2145g043_target_soc
+                  data:
+                    value: "{{ night_target }}"
+            # Read back after ~60 s: say "fixed" only if the values really changed.
+            - wait_template: >-
+                {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') == night_start
+                   and states('time.givtcp_sd2145g043_charge_end_time_slot_1') == night_end
+                   and states('switch.givtcp_sd2145g043_enable_charge_schedule') == 'on'
+                   and states('number.givtcp_sd2145g043_target_soc') | float(0) == night_target | float(0) }}
+              timeout: "00:01:00"
+              continue_on_timeout: true
+            - variables:
+                still_wrong: >-
+                  {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start
+                     or states('time.givtcp_sd2145g043_charge_end_time_slot_1') != night_end
+                     or states('switch.givtcp_sd2145g043_enable_charge_schedule') != 'on'
+                     or states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0) }}
+                when: >-
+                  {{ 'after HA restart' if trigger.id == 'check_start' else 'before ' ~ night_start }}
+                notify_id: iog_night_watchdog
+                notify_title: >-
+                  {{ 'IOG night charge: watchdog could NOT fix it' if still_wrong else 'IOG night charge fixed' }}
+                notify_message: >-
+                  {% if still_wrong %}The watchdog could NOT fix the night slot {{ when }}.
+                  It was: {{ was }}. Now: slot {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') }}-{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') }},
+                  schedule {{ states('switch.givtcp_sd2145g043_enable_charge_schedule') }}, target {{ states('number.givtcp_sd2145g043_target_soc') }}%.
+                  Check the battery settings now.
+                  {%- else %}The watchdog fixed the night charge setup {{ when }}. It was: {{ was }}.
+                  Now: slot {{ night_start }}-{{ night_end }}, schedule on, target {{ night_target }}%.{% endif %}
+            - &iog_notify_all
+              sequence:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: "{{ notify_id }}"
+                    title: "{{ notify_title }}"
+                    message: "{{ notify_message }}"
+                - action: notify.mobile_app_tonys_iphone_16e
+                  continue_on_error: true
+                  data:
+                    title: "{{ notify_title }}"
+                    message: "{{ notify_message }}"
+                - action: notify.mobile_app_tonys_iphone_se
+                  continue_on_error: true
+                  data:
+                    title: "{{ notify_title }}"
+                    message: "{{ notify_message }}"
+                - action: notify.mobile_app_tonys_ipad_pro_2
+                  continue_on_error: true
+                  data:
+                    title: "{{ notify_title }}"
+                    message: "{{ notify_message }}"
+
+- alias: "IOG night charge morning check"
+  id: iog_night_charge_morning_check
+  description: >-
+    At 05:45 compare the SOC with the SOC stored at 23:30. If the battery is
+    under 80% and gained under 20 points, notify that it did not charge.
+  mode: single
+  max_exceeded: silent
+
+  triggers:
+    - trigger: time
+      at: "05:45:00"
+
+  actions:
+    - variables:
+        soc_now_raw: "{{ states('sensor.givtcp_sd2145g043_soc') }}"
+        soc_start_raw: "{{ states('input_number.iog_night_start_soc') }}"
+        known: "{{ is_number(soc_now_raw) and is_number(soc_start_raw) }}"
+        soc_now: "{{ soc_now_raw | float(0) }}"
+        soc_start: "{{ soc_start_raw | float(0) }}"
+        gain: "{{ soc_now - soc_start }}"
+    - if:
+        - condition: template
+          value_template: "{{ known and soc_now < 80 and gain < 20 }}"
+      then:
+        - variables:
+            notify_id: iog_night_not_charged
+            notify_title: "IOG battery did not charge last night"
+            notify_message: >-
+              The battery did not charge last night. SOC at 23:30: {{ soc_start | round(0) }}%.
+              SOC at 05:45: {{ soc_now | round(0) }}%. Gain: {{ gain | round(0) }} points.
+        - *iog_notify_all

@@ -52,6 +52,18 @@ until GivTCP is reinstalled and you've found your three entity IDs.
 - The battery stops at its charge target (92 %) or when full. That is correct.
 - Decision: [ADR 0002](decisions/0002-force-charge-during-daytime-dispatch.md).
 
+### Night slot restore and watchdog (IOG-26)
+- After every force ends, the off-window automation puts charge slot 1 back to
+  23:30-05:30 and target SOC to 92. It starts no new force until slot 1 is right.
+- **IOG night charge watchdog** (23:00, 23:20, HA start): if slot 1, the charge
+  schedule or the target is wrong, it fixes them and sends a "fixed" alert.
+  At 23:30 it stores the SOC in `input_number.iog_night_start_soc`.
+- **IOG night charge morning check** (05:45): SOC under 80 % and a gain under 20
+  points gives a "did not charge last night" alert.
+- Alerts: a persistent notification and the phones and iPads in HA. No e-mail.
+- Run `scripts/ha_inverter_card.py` first (it makes the helper), then the push.
+- Decision: [ADR 0004](decisions/0004-night-slot-restore-and-watchdog.md).
+
 ---
 
 ## Part 0 — Prerequisites
