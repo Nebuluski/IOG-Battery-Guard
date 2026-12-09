@@ -227,3 +227,16 @@ If Step 5(c) found no `..._temp_pause_discharge` select, control discharge via t
 ```
 
 Everything else (triggers, guard, structure) stays the same.
+
+## Battery alarm job (svc-jobs01)
+
+`scripts/iog_battery_alarm.py` is a read-only alarm. It uses only the Python
+standard library and changes nothing in Home Assistant.
+
+- **Who runs it:** Homelab-Services, on `svc-jobs01`, as two systemd timers (`OnCalendar`, `Europe/London`).
+- **When:** `--check night` at 23:25 (before the 23:30 slot). `--check morning` at 05:50 (after 05:30). The 23:30 look-up uses Europe/London time, not the host zone.
+- **night:** the charge slot is 23:30 to 05:30, the schedule is on, and the target is 92.
+- **morning:** the battery gained 20 points or more since 23:30, or is at 80 or more. The 23:30 level comes from HA history. The helper `input_number.iog_night_start_soc` is a cross-check only.
+- **On a fault:** it sends a message with `notify-owner.ps1` and exits 1. It exits 2 when it cannot read HA.
+- **Env:** `IOG_HA_TOKEN` (required), `IOG_HA_URL` (default `http://ha.lab.webber-family.org.uk:8123`), `IOG_NOTIFY_SCRIPT` (default `/opt/svc-jobs01/shared/notify-owner.ps1`).
+- `--dry-run` prints the message and does not send it.
