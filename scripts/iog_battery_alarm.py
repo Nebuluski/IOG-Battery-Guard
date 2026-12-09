@@ -30,6 +30,7 @@ E_ENABLE = f"switch.{PFX}enable_charge_schedule"
 E_TARGET = f"number.{PFX}target_soc"
 E_SOC = f"sensor.{PFX}soc"
 E_SNAP = "input_number.iog_night_start_soc"
+EXPECTED = (E_START, E_END, E_ENABLE, E_TARGET, E_SOC)
 BAD = {"unknown", "unavailable", "none", ""}
 HTTP_TIMEOUT = 10
 
@@ -61,7 +62,10 @@ def get_states(base: str, token: str) -> dict[str, dict]:
     data = _get(base, token, "/api/states")
     if not isinstance(data, list):
         raise ReadError("bad JSON from Home Assistant: /api/states is not a list")
-    return {s["entity_id"]: s for s in data if isinstance(s, dict) and "entity_id" in s}
+    states = {s["entity_id"]: s for s in data if isinstance(s, dict) and "entity_id" in s}
+    if not any(eid in states for eid in EXPECTED):
+        raise ReadError("Home Assistant returned none of the expected entities")
+    return states
 
 
 def _val(states: dict, eid: str) -> str:
@@ -140,12 +144,12 @@ def check_morning(
     """Return (problems, info). History at 23:30 is the primary start level.
 
     The HA helper is a cross-check only: a mismatch is reported, never a fault.
-    No history value raises ReadError (exit 2).
+    No history value, or no usable battery level, raises ReadError (exit 2).
     """
     now = now or datetime.now(timezone.utc)
     soc = _num(_val(states, E_SOC))
     if soc is None:
-        return [f"{E_SOC} is '{_val(states, E_SOC)}' (cannot read battery level)"], ""
+        raise ReadError(f"{E_SOC} is '{_val(states, E_SOC)}' (cannot read battery level)")
     start = history_soc_at_2330(base, token, now)
     if start is None:
         raise ReadError("no battery level in HA history at or before 23:30")

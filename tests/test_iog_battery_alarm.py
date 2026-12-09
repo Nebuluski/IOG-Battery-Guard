@@ -213,9 +213,28 @@ def test_morning_history_unknown_is_cannot_read(ha, notify):
     assert mod.run("morning") == 2
 
 
-def test_morning_soc_unknown_is_fault(ha, notify):
-    ha.states[mod.E_SOC] = "unavailable"
-    assert mod.run("morning") == 1
+@pytest.mark.parametrize("check", ["night", "morning"])
+def test_empty_states_is_read_error(ha, notify, check):
+    ha.states = {}
+    assert mod.run(check) == 2
+    assert "cannot read Home Assistant" in notify.read_text()
+
+
+@pytest.mark.parametrize("check", ["night", "morning"])
+def test_no_expected_entities_is_read_error(ha, notify, check):
+    ha.states = {"sensor.unrelated": "1"}
+    assert mod.run(check) == 2
+    assert "cannot read Home Assistant" in notify.read_text()
+
+
+@pytest.mark.parametrize("soc", ["unavailable", "unknown", "garbage", None])
+def test_morning_soc_unreadable_is_read_error(ha, notify, soc):
+    if soc is None:
+        del ha.states[mod.E_SOC]
+    else:
+        ha.states[mod.E_SOC] = soc
+    assert mod.run("morning") == 2
+    assert "cannot read Home Assistant" in notify.read_text()
 
 
 def test_history_window_before_2330(ha):
