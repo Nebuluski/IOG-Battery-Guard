@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """IOG battery alarm: runs on svc-jobs01 and tells the owner when HA's night charge is wrong.
 
-Python 3 stdlib only. Env: IOG_HA_TOKEN (required), IOG_HA_URL, IOG_NOTIFY_SCRIPT.
+Python 3 stdlib only. Env: IOG_HA_TOKEN (required), IOG_HA_URL, IOG_NOTIFY_SCRIPT, IOG_NOTIFY_SHELL (default pwsh).
 Exit codes: 0 = OK, 1 = fault found, 2 = config or read error.
 """
 
@@ -17,6 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 DEFAULT_URL = "http://homeassistant.lab.webber-family.org.uk:8123"
 DEFAULT_NOTIFY = "/opt/svc-jobs01/shared/notify-owner.ps1"
@@ -104,12 +105,20 @@ def _num(text: str) -> float | None:
         return None
 
 
+def window_2330_utc(now: datetime) -> tuple[datetime, datetime]:
+    """23:30 London time on the latest evening that is not after now, as UTC."""
+    london = ZoneInfo("Europe/London")
+    local = now.astimezone(london)
+    day = local.date()
+    if local.replace(hour=23, minute=30, second=0, microsecond=0) > local:
+        day -= timedelta(days=1)
+    start = datetime(day.year, day.month, day.day, 23, 30, tzinfo=london)
+    start_utc = start.astimezone(timezone.utc)
+    return start_utc, start_utc + timedelta(minutes=1)
+
+
 def history_soc_at_2330(base: str, token: str, now: datetime) -> float | None:
-    local = now.astimezone()
-    start = local.replace(hour=23, minute=30, second=0, microsecond=0)
-    if start > local:
-        start -= timedelta(days=1)
-    end = start + timedelta(minutes=1)
+    start, end = window_2330_utc(now)
     q = urllib.parse.urlencode(
         {"end_time": end.isoformat(), "filter_entity_id": E_SOC, "minimal_response": ""}
     )
@@ -178,9 +187,14 @@ def notify(subject: str, body: str, dry_run: bool) -> bool:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(body)
+        shell = os.environ.get("IOG_NOTIFY_SHELL", "").strip() or "pwsh"
+        cmd = [shell]
+        if os.path.basename(shell).lower().startswith(("pwsh", "powershell")):
+            cmd += ["-NoProfile", "-File"]
+        cmd += [script, "-Subject", subject, "-BodyFile", path]
         try:
             proc = subprocess.run(  # noqa: S603
-                ["pwsh", "-NoProfile", "-File", script, "-Subject", subject, "-BodyFile", path],
+                cmd,
                 capture_output=True,
                 text=True,
                 timeout=120,

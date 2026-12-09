@@ -1,7 +1,7 @@
 import importlib.util
 import json
 import pathlib
-import shutil
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -13,8 +13,6 @@ PATH = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "iog_battery
 spec = importlib.util.spec_from_file_location("iog_battery_alarm", PATH)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-
-pytestmark = pytest.mark.skipif(shutil.which("pwsh") is None, reason="needs pwsh for notify stub")
 
 TOKEN = "test-token-xyz"
 
@@ -89,11 +87,13 @@ def ha(monkeypatch):
 @pytest.fixture
 def notify(monkeypatch, tmp_path):
     log = tmp_path / "notify.log"
-    stub = tmp_path / "stub.ps1"
+    stub = tmp_path / "stub.py"
     stub.write_text(
-        "param([string]$Subject,[string]$BodyFile)\n"
-        f"Set-Content -LiteralPath '{log}' -Value ($Subject + \"`n\" + (Get-Content -Raw $BodyFile))\n"
+        "import sys\n"
+        "a = sys.argv\n"
+        f"open({str(log)!r}, 'w').write(a[a.index('-Subject')+1] + '\\n' + open(a[a.index('-BodyFile')+1]).read())\n"
     )
+    monkeypatch.setenv("IOG_NOTIFY_SHELL", sys.executable)
     monkeypatch.setenv("IOG_NOTIFY_SCRIPT", str(stub))
     return log
 
@@ -266,10 +266,9 @@ def test_dry_run_does_not_notify(ha, notify, capsys):
 
 
 def test_notify_failure_still_nonzero(ha, monkeypatch, tmp_path, capsys):
-    stub = tmp_path / "fail.ps1"
-    stub.write_text(
-        "param([string]$Subject,[string]$BodyFile)\n[Console]::Error.WriteLine('boom')\nexit 3\n"
-    )
+    stub = tmp_path / "fail.py"
+    stub.write_text("import sys\nsys.stderr.write('boom')\nsys.exit(3)\n")
+    monkeypatch.setenv("IOG_NOTIFY_SHELL", sys.executable)
     monkeypatch.setenv("IOG_NOTIFY_SCRIPT", str(stub))
     ha.states[mod.E_ENABLE] = "off"
     assert mod.run("night") == 1
@@ -292,4 +291,29 @@ def test_token_never_printed(ha, notify, capsys):
 
 def test_main_cli(ha, notify):
     assert mod.main(["--check", "night"]) == 0
-    assert timedelta(0) == timedelta(0)
+
+
+def test_window_gmt_and_bst():
+    utc = timezone.utc
+    # winter: London == UTC
+    start, end = mod.window_2330_utc(datetime(2026, 12, 9, 5, 50, tzinfo=utc))
+    assert start == datetime(2026, 12, 8, 23, 30, tzinfo=utc)
+    assert end - start == timedelta(minutes=1)
+    # summer (BST): 23:30 London is 22:30 UTC
+    start, _ = mod.window_2330_utc(datetime(2026, 7, 9, 4, 50, tzinfo=utc))
+    assert start == datetime(2026, 7, 8, 22, 30, tzinfo=utc)
+
+
+def test_window_across_clock_changes():
+    utc = timezone.utc
+    # clocks go forward 29-03-26 01:00 UTC; 28-03 evening is still GMT
+    start, _ = mod.window_2330_utc(datetime(2026, 3, 29, 4, 50, tzinfo=utc))
+    assert start == datetime(2026, 3, 28, 23, 30, tzinfo=utc)
+    # morning after: 30-03 05:50 BST = 04:50 UTC, 29-03 23:30 BST = 22:30 UTC
+    start, _ = mod.window_2330_utc(datetime(2026, 3, 30, 4, 50, tzinfo=utc))
+    assert start == datetime(2026, 3, 29, 22, 30, tzinfo=utc)
+    # clocks go back 25-10-26; night of 24-10 is BST, night of 25-10 is GMT
+    start, _ = mod.window_2330_utc(datetime(2026, 10, 25, 5, 50, tzinfo=utc))
+    assert start == datetime(2026, 10, 24, 22, 30, tzinfo=utc)
+    start, _ = mod.window_2330_utc(datetime(2026, 10, 26, 5, 50, tzinfo=utc))
+    assert start == datetime(2026, 10, 25, 23, 30, tzinfo=utc)
