@@ -43,3 +43,12 @@ description = "OpenSSH SHA256 host-key fingerprint"
 targetRules = ["generic-api-key"]
 regexTarget = "match"
 regexes = ['''SHA256:[A-Za-z0-9+/]{43}=?\s*$''']
+
+# --- age post-quantum identity -----------------------------------------------
+# gitleaks' built-in age-secret-key rule (8.30.1) matches only AGE-SECRET-KEY-1...;
+# an age >= 1.3 post-quantum identity is AGE-SECRET-KEY-PQ-1... and passes it.
+[[rules]]
+id = "age-pq-secret-key"
+description = "age post-quantum identity (AGE-SECRET-KEY-PQ-1...)"
+regex = '''(?i)AGE-SECRET-KEY-PQ-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}'''
+keywords = ["age-secret-key-pq"]
