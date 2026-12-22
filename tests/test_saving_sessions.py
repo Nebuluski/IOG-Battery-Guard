@@ -1,0 +1,1569 @@
+"""IOG-30: checks on the real automations (Saving Sessions, reserve, Zappi, guard, Power Up).
+
+The real Jinja templates are rendered from the YAML with a small fake of states, state_attr,
+is_state, as_timestamp and now. No network, no port.
+"""
+
+import datetime
+import importlib.util
+import json
+import pathlib
+import re
+import types
+
+import pytest
+
+yaml = pytest.importorskip("yaml")
+jinja2 = pytest.importorskip("jinja2")
+from jinja2.nativetypes import NativeEnvironment  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+GUARD_PATH = ROOT / "automations" / "iog_battery_guard.yaml"
+SS_PATH = ROOT / "automations" / "iog_saving_sessions.yaml"
+ACC, DEV = "a_0a1b2c3d", "dev0001"
+PD = f"event.octopus_energy_{ACC}_octoplus_power_down_events"
+PU = f"event.octopus_energy_{ACC}_octoplus_power_up_events"
+DISPATCH = f"binary_sensor.octopus_energy_{DEV}_intelligent_dispatching"
+RES = "number.givtcp_sd2145g043_battery_power_reserve"
+SOC = "sensor.givtcp_sd2145g043_soc"
+ZMODE = "select.myenergi_zappi_16103438_charge_mode"
+ZPLUG = "sensor.myenergi_zappi_16103438_plug_status"
+ZPOW = "sensor.myenergi_zappi_16103438_power_ct_internal_load"
+NOW = datetime.datetime(2026, 12, 22, 15, 0, tzinfo=datetime.timezone.utc)
+SEC = datetime.timedelta
+
+
+def load(path):
+    text = path.read_text(encoding="utf-8").replace("<octopus_account>", ACC)
+    return {a["id"]: a for a in yaml.safe_load(text.replace("<octopus_device>", DEV))}
+
+
+@pytest.fixture(scope="module")
+def autos():
+    return {**load(GUARD_PATH), **load(SS_PATH)}
+
+
+def walk(node):
+    if isinstance(node, dict):
+        yield node
+        for v in node.values():
+            yield from walk(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from walk(v)
+
+
+def at(minutes, now=NOW):
+    return (now + SEC(minutes=minutes)).isoformat()
+
+
+def session(start_min, length_min=60, now=NOW, **extra):
+    return {"id": 1, "start": at(start_min, now), "end": at(start_min + length_min, now), **extra}
+
+
+def ha_as_timestamp(v, default=None):
+    if isinstance(v, datetime.datetime):
+        return v.timestamp()
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        return float(v)
+    if isinstance(v, str):
+        try:
+            return datetime.datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
+        except ValueError:
+            return default
+    return default
+
+
+class Fake:
+    """states / attrs / last_changed, as HA would give them to a template."""
+
+    def __init__(self, states=None, attrs=None, changed=None, now=NOW):
+        self.s, self.a, self.c, self.now = states or {}, attrs or {}, changed or {}, now
+
+    def env(self):
+        env = NativeEnvironment()
+        fake = self
+
+        class States:
+            def __call__(self, e):
+                return fake.s.get(e, "unknown")
+
+            def __getattr__(self, domain):
+                def obj(name):
+                    eid = f"{domain}.{name}"
+                    if eid not in fake.s and eid not in fake.c:
+                        return None  # HA gives None for a missing entity
+                    return types.SimpleNamespace(last_changed=fake.c.get(eid))
+
+                return _Dom(obj)
+
+        class _Dom:
+            def __init__(self, f):
+                self.f = f
+
+            def __getattr__(self, name):
+                return self.f(name)
+
+        def is_number(v):
+            try:
+                float(v)
+                return True
+            except (TypeError, ValueError):
+                return False
+
+        env.filters["timestamp_custom"] = lambda v, f="%H:%M", local=True: (
+            datetime.datetime.fromtimestamp(float(v), datetime.timezone.utc).strftime(f)
+        )
+        env.globals.update(
+            states=States(),
+            state_attr=lambda e, a: self.a.get(e, {}).get(a),
+            is_state=lambda e, s: self.s.get(e, "unknown") == s,
+            is_number=is_number,
+            as_timestamp=ha_as_timestamp,
+            now=lambda: self.now,
+        )
+        return env
+
+    def render(self, tpl, ctx=None):
+        return self.env().from_string(tpl).render(**(ctx or {}))
+
+    def variables(self, block, ctx=None):
+        """Render a `variables:` block in order, like HA does. Returns the context."""
+        ctx = dict(ctx or {})
+        for k, v in block.items():
+            ctx[k] = self.render(v, ctx) if isinstance(v, str) and ("{{" in v or "{%" in v) else v
+        return ctx
+
+    def truth(self, tpl, ctx=None):
+        return self.render(tpl, ctx) in (True, "True", "true")
+
+
+def vars_of(auto):
+    return auto["actions"][0]["variables"]
+
+
+# ---- iog_reserve_manager ----------------------------------------------------------------
+
+
+def reserve(
+    autos,
+    base="10",
+    soc="55",
+    cur="4",
+    load=None,
+    joined="default",
+    ev="2026-12-22T14:55:00+00:00",
+    hold_until=0,
+    off=(),
+    now=NOW,
+):
+    if joined == "default":
+        joined = [session(60, now=now)]
+    states = {
+        "input_number.iog_reserve_soc": base,
+        SOC: soc,
+        RES: cur,
+        PD: ev,
+        "input_number.iog_session_load_kw": load or "unknown",
+        **{f"input_boolean.{o}": "on" for o in off},
+    }
+    attrs = {PD: {} if ev == "unavailable" else {"joined_events": joined}}
+    attrs["input_datetime.iog_hold_until"] = {"timestamp": hold_until}
+    fake = Fake(states, attrs, now=now)
+    return fake.variables(vars_of(autos["iog_reserve_manager"])), fake
+
+
+def wv(ctx):
+    return ctx["write_val"]
+
+
+def test_reserve_manager_has_the_right_triggers_and_mode(autos):
+    a = autos["iog_reserve_manager"]
+    assert a["mode"] == "restart"
+    t = a["triggers"]
+    assert {"trigger": "time_pattern", "minutes": "/5"} in t
+    assert {"trigger": "state", "entity_id": PD} in t
+    assert {"trigger": "homeassistant", "event": "start"} in t
+    watched = next(x["entity_id"] for x in t if isinstance(x.get("entity_id"), list))
+    assert set(watched) == {
+        "input_number.iog_reserve_soc",
+        "input_boolean.iog_off_all",
+        "input_boolean.iog_off_power_down",
+    }
+
+
+def test_hold_level_maths(autos):
+    # 1 h x 1.8 kW / 16.384 kWh = 10.99 % -> 11, plus base 10 plus 5 = 26
+    ctx, _ = reserve(autos)
+    assert ctx["hold_level"] == 26 and ctx["target"] == 26 and wv(ctx) == 26
+
+
+def test_hold_level_uses_the_load_helper_and_session_length(autos):
+    ctx, _ = reserve(autos, load="2.6", joined=[session(60, 120)])
+    # 2 h x 2.6 / 16.384 = 31.74 -> 32; 10 + 32 + 5 = 47
+    assert ctx["hold_level"] == 47
+
+
+def test_hold_is_capped_at_95(autos):
+    ctx, _ = reserve(autos, base="90", joined=[session(60, 180)], soc="100")
+    assert ctx["hold_level"] == 95 and wv(ctx) == 95
+
+
+def test_base_above_cap_is_never_lowered_by_the_cap(autos):
+    ctx, _ = reserve(autos, base="96", soc="100", cur="96")
+    assert ctx["hold_level"] == 96
+
+
+def test_no_hold_above_soc(autos):
+    ctx, _ = reserve(autos, soc="20", cur="4")
+    assert wv(ctx) == 20  # target 26, SOC 20
+
+
+def test_no_downward_ratchet_as_soc_falls(autos):
+    ctx, _ = reserve(autos, soc="15", cur="20")
+    assert wv(ctx) is None  # cand 15 is below the present 20: write nothing
+
+
+def test_no_write_when_already_at_target(autos):
+    ctx, _ = reserve(autos, soc="80", cur="26")
+    assert wv(ctx) is None
+
+
+def test_hold_raised_again_when_soc_rises(autos):
+    ctx, _ = reserve(autos, soc="40", cur="20")
+    assert wv(ctx) == 26
+
+
+def test_session_beyond_12_hours_is_not_held(autos):
+    ctx, _ = reserve(autos, joined=[session(13 * 60)], cur="4")
+    assert ctx["sess_start"] is None and wv(ctx) == 10  # base, raised from 4
+
+
+def test_release_at_session_start(autos):
+    # the session is running now: no future start, so the target is the base
+    ctx, _ = reserve(autos, joined=[session(-1)], cur="26", soc="60")
+    assert ctx["sess_start"] is None and wv(ctx) == 10
+
+
+def test_release_when_session_cancelled(autos):
+    ctx, fake = reserve(autos, joined=[], cur="26", soc="60", hold_until=NOW.timestamp() + 3600)
+    assert ctx["ev_known"] is True and ctx["freeze"] is False and wv(ctx) == 10
+
+
+def test_release_when_event_unavailable_and_hold_expired(autos):
+    ctx, _ = reserve(autos, ev="unavailable", cur="26", soc="60", hold_until=NOW.timestamp() - 5)
+    assert ctx["ev_known"] is False and ctx["freeze"] is False and wv(ctx) == 10
+
+
+def test_event_unavailable_keeps_reserve_until_known_start(autos):
+    ctx, _ = reserve(autos, ev="unavailable", cur="26", soc="60", hold_until=NOW.timestamp() + 600)
+    assert ctx["freeze"] is True and wv(ctx) is None
+
+
+def test_missing_joined_list_counts_as_unknown(autos):
+    ctx, _ = reserve(autos, joined=None, cur="26", soc="60", hold_until=NOW.timestamp() + 600)
+    assert ctx["ev_known"] is False and wv(ctx) is None
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"soc": "unknown"},
+        {"soc": "unavailable"},
+        {"cur": "unknown"},
+        {"cur": "unavailable"},
+        {"base": "unknown"},
+        {"base": "unavailable"},
+    ],
+)
+def test_unknown_inputs_write_nothing(autos, kw):
+    ctx, _ = reserve(autos, **kw)
+    assert wv(ctx) is None
+
+
+def test_unknown_load_defaults_to_1_8(autos):
+    ctx, _ = reserve(autos, load=None)
+    assert ctx["load"] == 1.8
+
+
+PAST_HOLD = NOW.timestamp() - 100  # a hold recorded earlier (after 2001: "pending")
+
+
+def test_off_power_down_alone_gives_back_the_base_and_keeps_it(autos):
+    ctx, _ = reserve(autos, off=("iog_off_power_down",), cur="26", soc="60")
+    assert ctx["allowed"] is False and ctx["target"] == 10 and wv(ctx) == 10
+    ctx, _ = reserve(autos, off=("iog_off_power_down",), cur="4", soc="60")
+    assert wv(ctx) == 10  # the base is still kept
+
+
+def test_off_all_releases_a_running_hold_to_the_base(autos):
+    ctx, _ = reserve(autos, off=("iog_off_all",), cur="26", soc="60", hold_until=PAST_HOLD)
+    assert ctx["pending"] is True and wv(ctx) == 10
+
+
+def test_off_all_writes_nothing_once_released_or_never_held(autos):
+    for kw in (
+        {"cur": "26", "hold_until": 0},  # no hold recorded: the owner's value stays
+        {"cur": "4", "hold_until": PAST_HOLD},  # released already: never raised
+        {"cur": "10", "hold_until": PAST_HOLD},
+        {"cur": "50", "hold_until": 946684800},  # the 2000-01-01 default is "no hold"
+    ):
+        ctx, _ = reserve(autos, off=("iog_off_all",), soc="60", **kw)
+        assert wv(ctx) is None, kw
+
+
+def test_off_all_retries_until_the_reserve_reads_back(autos):
+    ctx, _ = reserve(autos, off=("iog_off_all",), cur="26", soc="60", hold_until=PAST_HOLD)
+    assert wv(ctx) == 10
+    ctx, _ = reserve(autos, off=("iog_off_all",), cur="10", soc="60", hold_until=PAST_HOLD)
+    assert wv(ctx) is None
+
+
+def reserve_steps(autos):
+    steps = autos["iog_reserve_manager"]["actions"]
+    return steps[1], steps[2], steps[-1]  # record, write, clear
+
+
+def test_hold_until_is_recorded_before_the_write(autos):
+    record, write, _ = reserve_steps(autos)
+    assert record["then"][0]["data"] == {"timestamp": "{{ sess_start | int }}"}
+    assert "number.set_value" in json.dumps(write)
+    ctx, fake = reserve(autos, hold_until=0)
+    assert fake.truth(record["if"][0]["value_template"], ctx) is True
+    ctx, fake = reserve(autos, hold_until=0, off=("iog_off_all",))
+    assert fake.truth(record["if"][0]["value_template"], ctx) is False
+
+
+def test_hold_until_is_cleared_only_after_the_reserve_reads_back_at_base(autos):
+    _, _, clear = reserve_steps(autos)
+    assert clear["then"][0]["data"] == {"datetime": "2000-01-01 00:00:00"}
+    cond = clear["if"][0]["value_template"]
+    ctx, fake = reserve(autos, joined=[], cur="10", hold_until=PAST_HOLD)
+    assert fake.truth(cond, ctx) is True
+    ctx, fake = reserve(autos, off=("iog_off_all",), cur="10", hold_until=PAST_HOLD)
+    assert fake.truth(cond, ctx) is True
+    # the write did not take: keep the hold so the next tick retries
+    ctx, fake = reserve(autos, off=("iog_off_all",), cur="26", hold_until=PAST_HOLD)
+    assert fake.truth(cond, ctx) is False
+    # a hold that is still wanted, or an unavailable event with the start ahead
+    ctx, fake = reserve(autos, cur="10", hold_until=NOW.timestamp() + 3600)
+    assert fake.truth(cond, ctx) is False
+    ctx, fake = reserve(autos, ev="unavailable", cur="10", hold_until=NOW.timestamp() + 600)
+    assert fake.truth(cond, ctx) is False
+    ctx, fake = reserve(autos, cur="10", hold_until=0)
+    assert fake.truth(cond, ctx) is False
+
+
+def test_reserve_write_is_read_back_and_logged(autos):
+    acts = reserve_steps(autos)[1]["then"]
+    kinds = [a.get("action") or next(iter(a)) for a in acts]
+    assert kinds[:2] == ["number.set_value", "wait_template"]
+    assert acts[0]["continue_on_error"] is True
+    blob = json.dumps(acts)
+    assert "persistent_notification.create" in blob and "logbook.log" in blob
+    assert "notify.mobile_app" not in blob  # a failed write is persistent only
+
+
+def test_reserve_manager_is_the_only_reserve_writer(autos):
+    for aid, a in autos.items():
+        wrote = any(d.get("action") == "number.set_value" and RES in json.dumps(d) for d in walk(a))
+        assert wrote == (aid == "iog_reserve_manager"), aid
+    assert (
+        "battery_power_reserve"
+        not in (ROOT / "ha" / "scripts" / "iog_force_charge.yaml").read_text()
+    )
+
+
+# ---- iog_power_down_join -----------------------------------------------------------------
+
+
+def join_todo(autos, available, joined, now=NOW):
+    attrs = {PD: {}}
+    if available != "missing":
+        attrs[PD]["available_events"] = available
+    if joined != "missing":
+        attrs[PD]["joined_events"] = joined
+    fake = Fake(attrs=attrs, now=now)
+    return fake.variables(vars_of(autos["iog_power_down_join"]))["todo"]
+
+
+def offer(code="EVENT_1", sid=9547, start_min=60, **kw):
+    return {
+        "id": sid,
+        "code": code,
+        "start": at(start_min),
+        "end": at(start_min + 60),
+        "octopoints_per_kwh": 51,
+        **kw,
+    }
+
+
+@pytest.mark.parametrize("avail", [[], None, "missing"])
+@pytest.mark.parametrize("joined", [[], None, "missing"])
+def test_join_empty_none_or_missing_lists_do_not_crash(autos, avail, joined):
+    assert join_todo(autos, avail, joined) == []
+
+
+def test_join_offers_a_future_event(autos):
+    todo = join_todo(autos, [offer()], [])
+    assert [t["code"] for t in todo] == ["EVENT_1"]
+    assert todo[0]["id"] == "9547" and todo[0]["points"] == 51
+
+
+def test_join_skips_already_joined_by_id_even_with_int_vs_str(autos):
+    assert join_todo(autos, [offer()], [{"id": "9547", "start": at(60), "end": at(120)}]) == []
+    assert join_todo(autos, [offer()], [{"id": 9547, "start": at(60), "end": at(120)}]) == []
+
+
+def test_join_skips_past_started_and_codeless_events(autos):
+    avail = [
+        offer("A", 1, -30),
+        offer("B", 2, 60) | {"code": ""},
+        offer("C", 3, 60) | {"code": None},
+        {k: v for k, v in offer("D", 4).items() if k != "code"},
+        {k: v for k, v in offer("E", 5).items() if k != "start"},
+        offer("F", 6, 60) | {"start": "garbage"},
+        offer("G", 7, 90),
+    ]
+    assert [t["code"] for t in join_todo(autos, avail, [])] == ["G"]
+
+
+def test_join_handles_two_offers_and_one_joined(autos):
+    todo = join_todo(autos, [offer("A", 1), offer("B", 2, 120)], [session(60) | {"id": 1}])
+    assert [t["code"] for t in todo] == ["B"]
+
+
+def test_join_call_waits_then_notifies_once_per_code(autos):
+    a = autos["iog_power_down_join"]
+    rep = next(d for d in walk(a["actions"]) if "repeat" in d)["repeat"]["sequence"]
+    join = next(d for d in rep if d.get("action", "").startswith("octopus_energy.join_"))
+    assert join["action"] == "octopus_energy.join_octoplus_power_down_session_event"
+    assert join["continue_on_error"] is True
+    assert join["target"] == {"entity_id": PD} and join["data"] == {"event_code": "{{ code }}"}
+    wait = next(d for d in rep if "wait_template" in d)
+    assert wait["timeout"] == "00:20:00" and wait["continue_on_timeout"] is True
+    conds = [c["conditions"][0]["value_template"] for c in rep[-1]["choose"]]
+    fake = Fake({"input_text.iog_power_down_last_code": "joined:X"})
+    ctx = {"code": "X", "last": "joined:X"}
+    assert fake.truth(conds[0], {**ctx, "joined_ok": True}) is False  # no repeat
+    assert fake.truth(conds[0], {**ctx, "last": "failed:X", "joined_ok": True}) is True
+    assert fake.truth(conds[1], {**ctx, "last": "joined:X", "joined_ok": False}) is True
+    assert fake.truth(conds[1], {**ctx, "last": "failed:X", "joined_ok": False}) is False
+
+
+def test_join_respects_switches(autos):
+    cond = autos["iog_power_down_join"]["conditions"][0]["value_template"]
+    assert Fake().truth(cond) is True  # helpers unknown: runs
+    assert Fake({"input_boolean.iog_off_all": "on"}).truth(cond) is False
+    assert Fake({"input_boolean.iog_off_auto_join": "on"}).truth(cond) is False
+
+
+# ---- guard truth table -------------------------------------------------------------------
+
+
+def guard(autos, dispatch="on", zappi="0", joined=None, off=()):
+    states = {DISPATCH: dispatch, ZPOW: zappi, **{f"input_boolean.{o}": "on" for o in off}}
+    fake = Fake(states, {PD: {"joined_events": joined}} if joined is not None else {})
+    return fake.variables(vars_of(autos["iog_battery_guard"]))
+
+
+NO_SESSION, IN_SESSION = [], [session(-10)]
+
+
+@pytest.mark.parametrize(
+    "dispatch,zappi,joined,need,clear",
+    [
+        ("on", "0", NO_SESSION, True, False),
+        ("on", "0", IN_SESSION, False, True),  # session: battery covers the house
+        ("on", "500", IN_SESSION, True, False),  # the car draws power: guard wins
+        ("on", "unknown", IN_SESSION, True, False),  # unknown Zappi keeps the pause
+        ("on", "unavailable", IN_SESSION, True, False),
+        ("on", "unknown", NO_SESSION, True, False),
+        ("off", "0", NO_SESSION, False, True),
+        ("off", "0", IN_SESSION, False, True),
+        ("off", "500", NO_SESSION, True, False),
+        ("off", "unknown", NO_SESSION, False, False),
+        ("unavailable", "0", NO_SESSION, False, False),
+        ("unavailable", "500", NO_SESSION, True, False),
+        ("on", "0", None, True, False),  # event attribute missing: not a session
+        ("on", "0", [session(60)], True, False),  # session not started yet
+        ("on", "0", [session(-70)], True, False),  # session over
+    ],
+)
+def test_guard_truth_table(autos, dispatch, zappi, joined, need, clear):
+    v = guard(autos, dispatch, zappi, joined)
+    assert (v["need_pause"], v["known_clear"]) == (need, clear)
+
+
+def test_guard_session_exemption_is_off_with_the_power_down_switch(autos):
+    v = guard(autos, "on", "0", IN_SESSION, off=("iog_off_power_down",))
+    assert v["need_pause"] is True and v["known_clear"] is False
+
+
+def test_guard_switches_disable_it(autos):
+    assert guard(autos)["guard_disabled"] is False
+    assert guard(autos, off=("iog_off_guard",))["guard_disabled"] is True
+    assert guard(autos, off=("iog_off_all",))["guard_disabled"] is True
+    assert guard(autos, off=("iog_off_smart_charge",))["guard_disabled"] is False
+
+
+def test_guard_toggle_cancels_the_pause_once_then_stops(autos):
+    g = autos["iog_battery_guard"]
+    trig = next(t for t in g["triggers"] if t.get("id") == "guard_off")
+    assert trig["to"] == "on"
+    assert set(trig["entity_id"]) == {"input_boolean.iog_off_guard", "input_boolean.iog_off_all"}
+    step = g["actions"][1]
+    blob = json.dumps(step)
+    assert "guard_off" in blob and '"Cancel"' in blob and '"stop"' in blob
+    # the disable test sits before the pause/release logic
+    assert g["actions"][2]["value_template"] == "{{ not guard_disabled }}"
+    assert "choose" in g["actions"][3]
+
+
+def test_guard_still_never_touches_force_or_reserve(autos):
+    blob = json.dumps(autos["iog_battery_guard"])
+    assert "force_charge" not in blob and RES not in blob
+
+
+# ---- off-window reasons --------------------------------------------------------------------
+
+
+def reason_tpl(autos):
+    return autos["iog_offwindow_charge"]["actions"][0]["if"][0]["value_template"]
+
+
+def reason(
+    autos,
+    now=NOW,
+    dispatch="on",
+    planned="smart",
+    pu=None,
+    joined="on",
+    pd=None,
+    off=(),
+    pu_until="auto",
+):
+    states = {
+        DISPATCH: dispatch,
+        "input_boolean.iog_power_up_joined": joined,
+        **{f"input_boolean.{o}": "on" for o in off},
+    }
+    attrs = {DISPATCH: {"planned_dispatches": []}, PU: {}, PD: {}}
+    if planned:
+        attrs[DISPATCH]["planned_dispatches"] = [
+            {"source": planned, "start": at(-10, now), "end": at(20, now)}
+        ]
+    if pu is not None:
+        attrs[PU]["events"] = pu
+    if pu_until == "auto":  # the end stored once by the Power Up automation
+        pu_until = ha_as_timestamp(pu[0]["end"]) if pu else 0
+    attrs["input_datetime.iog_power_up_until"] = {"timestamp": pu_until}
+    if pd is not None:
+        attrs[PD]["joined_events"] = pd
+    return Fake(states, attrs, now=now).truth(reason_tpl(autos))
+
+
+def test_reason_smart_dispatch(autos):
+    assert reason(autos) is True
+
+
+def test_reason_boost_dispatch_is_not_enough(autos):
+    assert reason(autos, planned="boost") is False
+    assert reason(autos, planned="unknown") is False
+
+
+def test_reason_power_up_joined_current_session(autos):
+    pu = [session(-10)]
+    assert reason(autos, dispatch="off", planned=None, pu=pu) is True
+
+
+def test_reason_power_up_only_up_to_the_stored_end(autos):
+    a, b = session(-10, 30), session(20, 60)  # A ends +20; B is listed and starts when A ends
+    pu = [a, b]
+    stored_end = ha_as_timestamp(a["end"])
+    assert reason(autos, dispatch="off", planned=None, pu=pu, pu_until=stored_end) is True
+    later = NOW + SEC(minutes=30)  # inside B, after the stored A end
+    assert (
+        reason(autos, now=later, dispatch="off", planned=None, pu=pu, pu_until=stored_end) is False
+    )
+    assert reason(autos, dispatch="off", planned=None, pu=pu, pu_until=0) is False  # none stored
+    assert reason(autos, dispatch="off", planned=None, pu=pu, pu_until=946684800.0) is False
+
+
+def test_reason_power_up_not_joined_never_charges(autos):
+    assert reason(autos, dispatch="off", planned=None, pu=[session(-10)], joined="off") is False
+    assert reason(autos, dispatch="off", planned=None, pu=[session(-10)], joined="unknown") is False
+
+
+def test_reason_power_up_needs_a_current_session(autos):
+    for pu in ([session(30)], [session(-90)], [], None):
+        assert reason(autos, dispatch="off", planned=None, pu=pu) is False
+
+
+def test_reason_power_down_blocks_both_reasons(autos):
+    pd = [session(-10)]
+    assert reason(autos, pd=pd) is False
+    assert reason(autos, dispatch="off", planned=None, pu=[session(-10)], pd=pd) is False
+    assert reason(autos, pd=[session(30)]) is True  # not started yet
+    assert reason(autos, pd=None) is True
+
+
+@pytest.mark.parametrize(
+    "off,smart,power_up",
+    [
+        ((), True, True),
+        (("iog_off_smart_charge",), False, True),
+        (("iog_off_power_up",), True, False),
+        (("iog_off_all",), False, False),
+        (("iog_off_guard", "iog_off_power_down", "iog_off_ev_block"), True, True),
+    ],
+)
+def test_reason_each_override(autos, off, smart, power_up):
+    assert reason(autos, off=off, pu=[session(-10)], joined="on") is (smart or power_up)
+    assert reason(autos, off=off) is smart
+    assert reason(autos, dispatch="off", planned=None, pu=[session(-10)], off=off) is power_up
+
+
+@pytest.mark.parametrize(
+    "hh,mm,want", [(23, 45, False), (2, 0, False), (5, 29, False), (5, 30, True)]
+)
+def test_reason_never_in_the_cheap_window(autos, hh, mm, want):
+    now = NOW.replace(hour=hh, minute=mm)
+    assert reason(autos, now=now) is want
+    assert reason(autos, now=now, dispatch="off", planned=None, pu=[session(-10, now=now)]) is want
+
+
+def test_force_length_follows_a_power_up_session_end(autos):
+    seq = next(
+        d
+        for d in walk(autos["iog_offwindow_charge"]["actions"])
+        if "mins" in (d.get("variables") or {})
+    )["variables"]
+    states = {DISPATCH: "off", "input_boolean.iog_power_up_joined": "on"}
+    attrs = {
+        DISPATCH: {"current_end": None},
+        PU: {"events": [session(-10, 57)]},
+        "input_datetime.iog_power_up_until": {"timestamp": NOW.timestamp() + 47 * 60},
+    }
+    ctx = Fake(states, attrs).variables(seq)
+    assert ctx["pu_end"] == pytest.approx(NOW.timestamp() + 47 * 60) and ctx["mins"] == 60
+    # not joined: no power-up end, the old 30 minute default
+    states["input_boolean.iog_power_up_joined"] = "off"
+    ctx = Fake(states, attrs).variables(seq)
+    assert ctx["pu_end"] is None and ctx["mins"] == 30
+
+
+def test_user_stop_reset_uses_the_combined_reason(autos):
+    off = autos["iog_offwindow_charge"]["actions"]
+    cond_state, cond_not = off[-1]["if"]
+    assert cond_state == {"condition": "state", "entity_id": DISPATCH, "state": "off"}
+    assert cond_not["condition"] == "not"
+    assert cond_not["conditions"][0]["value_template"] == reason_tpl(autos)
+
+
+@pytest.mark.parametrize(
+    "sensor,planned,forgets",
+    [
+        ("off", None, True),  # dispatch over, no reason
+        ("on", None, False),  # planned_dispatches refresh lacks the entry for a moment
+        ("on", "smart", False),
+        ("unknown", None, False),
+        ("unavailable", None, False),
+    ],
+)
+def test_user_stop_is_forgotten_only_on_dispatch_off_and_no_reason(autos, sensor, planned, forgets):
+    cond_state, cond_not = autos["iog_offwindow_charge"]["actions"][-1]["if"]
+    attrs = {DISPATCH: {"planned_dispatches": []}}
+    if planned:
+        attrs[DISPATCH]["planned_dispatches"] = [
+            {"source": "smart", "start": at(-10), "end": at(20)}
+        ]
+    fake = Fake({DISPATCH: sensor}, attrs)
+    no_reason = not fake.truth(cond_not["conditions"][0]["value_template"])
+    assert (sensor == cond_state["state"] and no_reason) is forgets
+
+
+def test_loop_and_start_share_the_reason_and_cancel_only_owned(autos):
+    off = autos["iog_offwindow_charge"]["actions"]
+    loop = off[0]["then"][0]["repeat"]["while"]
+    assert loop[0]["value_template"] == reason_tpl(autos)
+    stop = off[1]
+    assert stop["if"][0] == {
+        "condition": "state",
+        "entity_id": "input_boolean.iog_offwindow_owned",
+        "state": "on",
+    }
+
+
+def test_offwindow_wait_wakes_on_the_switches(autos):
+    waits = [d for d in walk(autos["iog_offwindow_charge"]["actions"]) if "wait_for_trigger" in d]
+    ids = json.dumps(waits[0]["wait_for_trigger"])
+    for sw in ("iog_off_all", "iog_off_smart_charge", "iog_off_power_up"):
+        assert sw in ids
+
+
+def test_watchdog_and_morning_check_honour_only_off_all(autos):
+    for aid in ("iog_night_charge_watchdog", "iog_night_charge_morning_check"):
+        cond = autos[aid]["conditions"][0]["value_template"]
+        assert "iog_off_all" in cond and "iog_off_guard" not in cond
+        assert Fake().truth(cond) is True
+        assert Fake({"input_boolean.iog_off_all": "on"}).truth(cond) is False
+        assert Fake({"input_boolean.iog_off_guard": "on"}).truth(cond) is True
+
+
+# ---- Zappi stop and restore ----------------------------------------------------------------
+
+CHARGE = ("Fast", "Eco", "Eco+")
+BRANCHES = ("owner", "resend", "restore", "stop", "alert")
+
+
+def marker_for(joined):
+    return f"ok:{int(ha_as_timestamp(joined[0]['start']))}"
+
+
+def ev_branch(
+    autos,
+    flag=False,
+    mode="Fast",
+    plug="EV Connected",
+    joined="active",
+    ev="2026-12-22T14:58:00+00:00",
+    restore_at=0,
+    flag_age=600,
+    skip="",
+    marker=False,
+    zappi="500",
+    dispatch="off",
+    now=NOW,
+    off=(),
+):
+    if joined == "active":
+        joined = [session(-10, now=now)]
+    if marker:
+        skip = marker_for(joined)
+    states = {
+        PD: ev,
+        ZMODE: mode,
+        ZPLUG: plug,
+        ZPOW: zappi,
+        DISPATCH: dispatch,
+        "input_boolean.iog_zappi_stopped": "on" if flag else "off",
+        "input_select.iog_zappi_saved_mode": "Eco",
+        "input_text.iog_ev_block_skip": skip,
+        **{f"input_boolean.{o}": "on" for o in off},
+    }
+    attrs = {
+        PD: {} if ev == "unavailable" else {"joined_events": joined},
+        "input_datetime.iog_ev_restore_at": {"timestamp": restore_at},
+    }
+    changed = {"input_boolean.iog_zappi_stopped": now - SEC(seconds=flag_age)}
+    fake = Fake(states, attrs, changed, now=now)
+    a = autos["iog_power_down_ev_block"]
+    ctx = fake.variables(vars_of(a))
+    for name, br in zip(BRANCHES, a["actions"][1]["choose"], strict=True):
+        if fake.truth(br["conditions"][0]["value_template"], ctx):
+            return name, ctx
+    return None, ctx
+
+
+def test_zappi_stops_for_a_session_with_a_car_really_charging(autos):
+    for mode in CHARGE:
+        assert ev_branch(autos, mode=mode)[0] == "stop"
+
+
+def test_zappi_stops_when_the_dispatch_is_on_even_if_idle(autos):
+    assert ev_branch(autos, zappi="0", dispatch="on")[0] == "stop"
+    assert ev_branch(autos, zappi="unknown", dispatch="on")[0] == "stop"
+
+
+@pytest.mark.parametrize(
+    "kw",
+    [
+        {"zappi": "0"},  # plugged in and idle: left alone (re-powering can start the car)
+        {"zappi": "200"},
+        {"zappi": "unknown"},
+        {"zappi": "unavailable"},
+        {"zappi": "0", "dispatch": "unknown"},
+        {"plug": "EV Disconnected"},
+        {"plug": "unknown"},
+        {"mode": "Stopped"},
+        {"mode": "unavailable"},
+        {"joined": []},
+        {"joined": [session(30)]},
+        {"ev": "unavailable"},
+        {"off": ("iog_off_all",)},
+        {"off": ("iog_off_power_down",)},
+        {"off": ("iog_off_ev_block",)},
+    ],
+)
+def test_zappi_not_stopped_when(autos, kw):
+    assert ev_branch(autos, **kw)[0] is None
+
+
+def test_zappi_not_stopped_again_after_a_hand_change_in_the_same_session(autos):
+    _, ctx = ev_branch(autos)
+    key = ctx["key"]
+    assert ev_branch(autos, skip=f"skip:{key}")[0] is None
+    assert ev_branch(autos, skip="skip:123")[0] == "stop"
+    assert ev_branch(autos, skip=f"ok:{key}")[0] == "stop"  # a stale marker never blocks a stop
+
+
+def test_zappi_restore_when_the_session_ends(autos):
+    assert ev_branch(autos, flag=True, mode="Stopped", joined=[session(-70)])[0] == "restore"
+    assert ev_branch(autos, flag=True, mode="Stopped", joined=[])[0] == "restore"  # cancelled
+    # with no marker the saved mode is sent even if the select does not read Stopped
+    assert ev_branch(autos, flag=True, mode="Eco", joined=[])[0] == "restore"
+
+
+@pytest.mark.parametrize("sw", ["iog_off_all", "iog_off_power_down", "iog_off_ev_block"])
+def test_zappi_restore_when_a_switch_goes_on(autos, sw):
+    assert ev_branch(autos, flag=True, mode="Stopped", marker=True, off=(sw,))[0] == "restore"
+
+
+def test_zappi_stays_stopped_during_the_session(autos):
+    assert ev_branch(autos, flag=True, mode="Stopped", marker=True)[0] is None
+    # Stopped reads back but the marker is missing: record it (resend branch)
+    assert ev_branch(autos, flag=True, mode="Stopped")[0] == "resend"
+
+
+def test_zappi_event_unavailable_restores_only_after_the_stored_end(autos):
+    past, future = NOW.timestamp() - 60, NOW.timestamp() + 600
+    kw = {"flag": True, "mode": "Stopped", "ev": "unavailable", "marker": False}
+    assert ev_branch(autos, restore_at=past, **kw)[0] == "restore"
+    assert ev_branch(autos, restore_at=future, **kw)[0] is None
+
+
+def test_zappi_hand_change_needs_the_marker_and_300_s(autos):
+    kw = {"flag": True, "mode": "Eco+"}
+    assert ev_branch(autos, flag_age=600, marker=True, mode="Eco+", flag=True)[0] == "owner"
+    # a failed stop (no marker) is NOT an owner change: Stopped is sent again
+    assert ev_branch(autos, flag_age=600, **kw)[0] == "resend"
+    assert ev_branch(autos, flag_age=30, marker=True, **kw)[0] is None
+    assert ev_branch(autos, flag_age=290, marker=True, **kw)[0] is None
+    assert ev_branch(autos, flag_age=310, marker=True, **kw)[0] == "owner"
+
+
+def test_zappi_orphan_alert_branch(autos):
+    night = NOW.replace(hour=23, minute=45)
+    kw = {"mode": "Stopped", "joined": [session(-70, now=night)], "now": night}
+    assert ev_branch(autos, **kw)[0] == "alert"
+    assert (
+        ev_branch(autos, dispatch="on", **{**kw, "now": NOW, "joined": [session(-70)]})[0]
+        == "alert"
+    )
+    assert (
+        ev_branch(autos, **{**kw, "now": NOW, "joined": [session(-70)]})[0] is None
+    )  # day, no dispatch
+    assert ev_branch(autos, plug="EV Disconnected", **kw)[0] is None
+    assert ev_branch(autos, **{**kw, "joined": [session(-10, now=night)]})[0] is None  # session on
+    assert ev_branch(autos, flag=True, **kw)[0] == "restore"
+    # once per night: the same key blocks a second message
+    _, ctx = ev_branch(autos, **kw)
+    assert ev_branch(autos, skip=ctx["alert_key"], **kw)[0] is None
+    assert ev_branch(autos, skip="alert:2026-12-21:n", **kw)[0] == "alert"
+
+
+def ev_seq(autos, which):
+    return autos["iog_power_down_ev_block"]["actions"][1]["choose"][BRANCHES.index(which)][
+        "sequence"
+    ]
+
+
+def test_zappi_triggers_include_dispatch_on_and_power_above_200(autos):
+    t = autos["iog_power_down_ev_block"]["triggers"]
+    assert {"trigger": "state", "entity_id": DISPATCH, "to": "on"} in t
+    assert {"trigger": "numeric_state", "entity_id": ZPOW, "above": 200, "for": "00:00:10"} in t
+
+
+def test_zappi_waits(autos):
+    waits = [d for d in walk(autos["iog_power_down_ev_block"]["actions"]) if "wait_template" in d]
+    assert sorted(w["timeout"] for w in waits) == ["00:00:30", "00:03:00", "00:03:00", "00:03:00"]
+
+
+def test_zappi_stop_saves_clears_flags_and_checks_the_flag_before_the_call(autos):
+    seq = ev_seq(autos, "stop")
+    acts = [s.get("action") or next(iter(s)) for s in seq]
+    call = [i for i, s in enumerate(seq) if s.get("data", {}).get("option") == "Stopped"][0]
+    assert (
+        acts.index("input_boolean.turn_on") < acts.index("wait_template") < acts.index("condition")
+    )
+    assert acts.index("condition") < call
+    assert acts.index("input_select.select_option") < acts.index("input_boolean.turn_on")
+    assert acts.index("input_datetime.set_datetime") < acts.index("input_boolean.turn_on")
+    clear = seq[acts.index("input_text.set_value")]
+    assert clear["data"]["value"] == "" and acts.index("input_text.set_value") < acts.index(
+        "input_boolean.turn_on"
+    )
+    assert seq[call]["continue_on_error"] is True
+    assert "input_boolean.iog_zappi_stopped" in seq[acts.index("condition")]["value_template"]
+    assert "ok:{{ key }}" in json.dumps(seq)  # the read-back marker
+
+
+def test_zappi_restore_alerts_before_the_restore_call(autos):
+    seq = ev_seq(autos, "restore")
+    idx = lambda f: [i for i, s in enumerate(seq) if f(s)][0]  # noqa: E731
+    alert = idx(
+        lambda s: "if" in s and "iog_ss_notify" in json.dumps(s) or "notify_id" in json.dumps(s)
+    )
+    call = idx(lambda s: "if" in s and "select.select_option" in json.dumps(s))
+    assert alert < call
+    assert "overdue" in seq[alert]["if"][0]["value_template"]
+    assert "has_marker" in seq[call]["if"][0]["value_template"]
+
+
+def test_zappi_flag_goes_off_only_after_the_mode_is_verified(autos):
+    final = ev_seq(autos, "restore")[-1]
+    ok = final["choose"][0]
+    assert "'Stopped'" in ok["conditions"][0]["value_template"]
+    assert any(s.get("action") == "input_boolean.turn_off" for s in ok["sequence"])
+    default = json.dumps(final["default"])
+    assert "input_boolean.turn_off" not in default and "persistent_notification.create" in default
+
+
+def test_zappi_flag_age_survives_a_missing_helper(autos):
+    tpl = vars_of(autos["iog_power_down_ev_block"])["flag_age"]
+    assert Fake().render(tpl, {"flag": True, "now_ts": 5000.0}) == 0.0  # no helper: no error
+    changed = {"input_boolean.iog_zappi_stopped": NOW - SEC(seconds=400)}
+    fake = Fake({"input_boolean.iog_zappi_stopped": "on"}, changed=changed)
+    assert fake.render(tpl, {"flag": True, "now_ts": NOW.timestamp()}) == pytest.approx(400)
+
+
+def day_rate_step(autos):
+    ok = ev_seq(autos, "restore")[-1]["choose"][0]["sequence"]
+    return ok, [s.get("action") or next(iter(s)) for s in ok]
+
+
+def test_after_a_verified_restore_waits_10_min_then_checks_the_day_rate(autos):
+    seq, acts = day_rate_step(autos)
+    assert acts.index("input_boolean.turn_off") < acts.index("delay") < len(acts) - 1
+    assert seq[acts.index("delay")]["delay"] == "00:10:00"
+
+
+@pytest.mark.parametrize(
+    "zappi,dispatch,hh,want",
+    [
+        ("500", "off", 12, True),
+        ("500", "on", 12, False),
+        ("500", "unknown", 12, True),
+        ("100", "off", 12, False),
+        ("unknown", "off", 12, False),
+        ("500", "off", 23, False),
+        ("500", "off", 3, False),
+        ("500", "off", 5, False),
+    ],
+)
+def test_day_rate_notice_condition(autos, zappi, dispatch, hh, want):
+    seq, acts = day_rate_step(autos)
+    step = seq[-1]
+    now = NOW.replace(hour=hh, minute=45 if hh == 23 else 0)
+    fake = Fake({ZPOW: zappi, DISPATCH: dispatch}, now=now)
+    assert fake.truth(step["if"][0]["value_template"]) is want
+    assert "iog_zappi_day_rate" in json.dumps(step["then"])
+
+
+def test_zappi_hand_change_branch_never_calls_the_zappi(autos):
+    seq = ev_seq(autos, "owner")
+    assert ZMODE not in json.dumps(seq)
+    assert "skip:{{ key }}" in json.dumps(seq)
+
+
+# ---- a tiny interpreter: run the real action lists, carry state from tick to tick ---------
+
+
+class Stop(Exception):
+    pass
+
+
+class Sim:
+    """Runs the YAML actions of one automation against a Fake, applying their effects."""
+
+    def __init__(self, autos, states, attrs, now=NOW):
+        self.autos, self.fake = autos, Fake(states, attrs, {}, now=now)
+        self.lag, self.pending, self.phone, self.zcalls, self.log = False, [], [], [], []
+
+    @property
+    def s(self):
+        return self.fake.s
+
+    def at_minutes(self, minutes):
+        self.fake.now = NOW + SEC(minutes=minutes)
+
+    def render(self, v, ctx):
+        if isinstance(v, str) and ("{{" in v or "{%" in v):
+            return self.fake.render(v, ctx)
+        if isinstance(v, dict):
+            return {k: self.render(x, ctx) for k, x in v.items()}
+        if isinstance(v, list):
+            return [self.render(x, ctx) for x in v]
+        return v
+
+    def cond(self, c, ctx):
+        kind = c["condition"]
+        if kind == "template":
+            return self.fake.truth(c["value_template"], ctx)
+        if kind == "state":
+            return self.s.get(c["entity_id"], "unknown") == c["state"]
+        if kind == "trigger":
+            ids = c["id"] if isinstance(c["id"], list) else [c["id"]]
+            return ctx["trigger"].id in ids
+        if kind == "not":
+            return not all(self.cond(x, ctx) for x in c["conditions"])
+        raise AssertionError(kind)
+
+    def tick(self, auto_id, minutes=None, trigger="tick"):
+        self.phone, self.zcalls = [], []
+        if minutes is not None:
+            self.at_minutes(minutes)
+        a = self.autos[auto_id]
+        ctx = {"trigger": types.SimpleNamespace(id=trigger)}
+        if not all(self.cond(c, ctx) for c in a.get("conditions", [])):
+            return self
+        try:
+            self.steps(a["actions"], ctx)
+        except Stop:
+            pass
+        return self
+
+    def steps(self, steps, ctx):
+        for st in steps:
+            if "variables" in st:
+                for k, v in st["variables"].items():
+                    ctx[k] = self.render(v, ctx)
+            elif "action" in st:
+                self.service(
+                    st["action"], st.get("target", {}), self.render(st.get("data", {}), ctx)
+                )
+            elif "if" in st:
+                if all(self.cond(c, ctx) for c in st["if"]):
+                    self.steps(st["then"], ctx)
+                else:
+                    self.steps(st.get("else", []), ctx)
+            elif "choose" in st:
+                for br in st["choose"]:
+                    if all(self.cond(c, ctx) for c in br["conditions"]):
+                        self.steps(br["sequence"], ctx)
+                        break
+                else:
+                    self.steps(st.get("default", []), ctx)
+            elif "repeat" in st:
+                for item in self.render(st["repeat"]["for_each"], ctx):
+                    self.steps(
+                        st["repeat"]["sequence"],
+                        {**ctx, "repeat": types.SimpleNamespace(item=item)},
+                    )
+            elif "sequence" in st:
+                self.steps(st["sequence"], ctx)
+            elif "condition" in st:
+                if not self.cond(st, ctx):
+                    raise Stop
+            elif "stop" in st:
+                raise Stop
+            elif "wait_template" in st or "delay" in st:
+                pass  # time does not pass inside a tick; the tests move the clock between ticks
+            else:
+                raise AssertionError(st)
+
+    def service(self, name, target, data):
+        eid = target.get("entity_id") if target else None
+        if name == "input_boolean.turn_on" or name == "input_boolean.turn_off":
+            self.s[eid] = "on" if name.endswith("on") else "off"
+            self.fake.c[eid] = self.fake.now
+        elif name == "input_select.select_option":
+            self.s[eid] = data["option"]
+        elif name == "input_text.set_value":
+            self.s[eid] = str(data["value"])
+        elif name == "input_datetime.set_datetime":
+            ts = (
+                float(data["timestamp"])
+                if "timestamp" in data
+                else datetime.datetime.fromisoformat(data["datetime"])
+                .replace(tzinfo=datetime.timezone.utc)
+                .timestamp()
+            )
+            self.fake.a.setdefault(eid, {})["timestamp"] = ts
+        elif name == "select.select_option":
+            self.zcalls.append(data["option"])
+            (self.pending.append if self.lag else self.apply)(data["option"])
+        elif name == "number.set_value":
+            self.s[eid] = str(data["value"])
+        elif name.startswith("notify.mobile_app"):
+            self.phone.append(data["data"]["tag"])
+        elif name == "octopus_energy.join_octoplus_power_down_session_event":
+            for o in self.fake.a[PD].get("offers", []):
+                if o["code"] == data["event_code"] and o["code"] in self.join_ok:
+                    self.fake.a[PD]["joined_events"].append(
+                        {"id": o["id"], "start": o["start"], "end": o["end"]}
+                    )
+        elif name in (
+            "persistent_notification.create",
+            "persistent_notification.dismiss",
+            "logbook.log",
+        ):
+            self.log.append((name, data))
+        else:
+            raise AssertionError(name)
+
+    join_ok = ()
+
+    def apply(self, option):
+        self.s[ZMODE] = option
+
+    def land(self):
+        """The myenergi cloud finally applies every queued Zappi write, in order."""
+        for opt in self.pending:
+            self.apply(opt)
+        self.pending = []
+
+
+def zsim(autos, joined, mode="Eco", zappi="500", dispatch="off", plug="EV Connected"):
+    states = {
+        PD: "2026-12-22T14:55:00+00:00",
+        ZMODE: mode,
+        ZPLUG: plug,
+        ZPOW: zappi,
+        DISPATCH: dispatch,
+        "input_boolean.iog_zappi_stopped": "off",
+        "input_select.iog_zappi_saved_mode": "none",
+        "input_text.iog_ev_block_skip": "",
+    }
+    attrs = {PD: {"joined_events": joined}, "input_datetime.iog_ev_restore_at": {"timestamp": 0}}
+    return Sim(autos, states, attrs)
+
+
+EV = "iog_power_down_ev_block"
+FLAG = "input_boolean.iog_zappi_stopped"
+SKIP = "input_text.iog_ev_block_skip"
+SESSION = [session(10, 60)]  # 15:10-16:10
+MARK = marker_for(SESSION)
+
+
+def stopped_for_the_session(autos):
+    sim = zsim(autos, SESSION)
+    sim.tick(EV, 0)
+    assert sim.s[ZMODE] == "Eco" and sim.s[FLAG] == "off"  # session not started
+    sim.tick(EV, 15)
+    return sim
+
+
+def test_seq_normal_stop_hold_and_restore(autos):
+    sim = stopped_for_the_session(autos)
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.s[SKIP]) == ("Stopped", "on", MARK)
+    assert sim.s["input_select.iog_zappi_saved_mode"] == "Eco"
+    sim.tick(EV, 40)
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.zcalls) == ("Stopped", "on", [])
+    sim.tick(EV, 71)  # the session is over
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.s[SKIP]) == ("Eco", "off", "")
+    assert sim.s["input_select.iog_zappi_saved_mode"] == "none"
+    sim.tick(EV, 76)
+    assert sim.zcalls == [] and sim.phone == []  # stable afterwards
+
+
+def test_seq_idle_plugged_car_is_left_alone_until_it_draws_power(autos):
+    sim = zsim(autos, SESSION, zappi="0")
+    sim.tick(EV, 15)
+    assert sim.s[ZMODE] == "Eco" and sim.zcalls == []
+    sim.s[ZPOW] = "600"
+    sim.tick(EV, 20, "zappi")
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Stopped", "on")
+
+
+def test_seq_failed_stop_is_not_an_owner_change_and_is_resent(autos):
+    sim = zsim(autos, SESSION)
+    sim.lag = True  # the write never lands
+    sim.tick(EV, 15)
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.s[SKIP]) == ("Eco", "on", "")  # no marker
+    for m in (20, 25, 30, 35):  # well past 300 s: still not read as an owner change
+        sim.tick(EV, m)
+        assert sim.s[FLAG] == "on" and sim.zcalls == ["Stopped"], m
+    assert sim.s[SKIP] == ""
+
+
+def test_seq_late_stop_lands_then_marker_is_recorded(autos):
+    sim = zsim(autos, SESSION)
+    sim.lag = True
+    sim.tick(EV, 15)
+    sim.land()  # the Stop finally lands
+    sim.tick(EV, 20)
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.s[SKIP]) == ("Stopped", "on", MARK)
+    assert sim.zcalls == []  # nothing resent
+
+
+def test_seq_late_stop_cannot_win_after_the_session(autos):
+    sim = zsim(autos, SESSION)
+    sim.lag = True
+    sim.tick(EV, 15)
+    sim.tick(EV, 30)  # Stopped queued twice, never landed
+    sim.tick(EV, 71)  # session over, no marker: the saved mode is sent anyway
+    assert sim.zcalls == ["Eco"] and sim.s[FLAG] == "off"
+    sim.land()  # every queued write lands in order: the restore is last
+    assert sim.s[ZMODE] == "Eco"
+
+
+def test_seq_owner_change_is_respected_and_not_stopped_again(autos):
+    sim = stopped_for_the_session(autos)
+    sim.s[ZMODE] = "Fast"  # the owner changes the mode by hand
+    sim.tick(EV, 17)  # flag is only 2 min old: wait
+    assert sim.s[FLAG] == "on" and sim.zcalls == []
+    sim.tick(EV, 22)
+    assert (sim.s[FLAG], sim.s[SKIP], sim.s[ZMODE]) == (
+        "off",
+        f"skip:{int(ha_as_timestamp(SESSION[0]['start']))}",
+        "Fast",
+    )
+    sim.tick(EV, 27)
+    assert sim.s[ZMODE] == "Fast" and sim.zcalls == []
+    sim.tick(EV, 71)
+    assert sim.s[ZMODE] == "Fast" and sim.phone == []
+
+
+def test_seq_session_cancelled_restores(autos):
+    sim = stopped_for_the_session(autos)
+    sim.fake.a[PD]["joined_events"] = []
+    sim.tick(EV, 30)
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Eco", "off")
+
+
+@pytest.mark.parametrize("sw", ["iog_off_all", "iog_off_power_down", "iog_off_ev_block"])
+def test_seq_switch_on_restores_mid_session(autos, sw):
+    sim = stopped_for_the_session(autos)
+    sim.s[f"input_boolean.{sw}"] = "on"
+    sim.tick(EV, 30, "switch")
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Eco", "off")
+    sim.tick(EV, 35)
+    assert sim.s[ZMODE] == "Eco" and sim.zcalls == []  # and it is not stopped again
+
+
+def test_seq_restart_mid_session_and_after_the_end(autos):
+    sim = stopped_for_the_session(autos)
+    sim.tick(EV, 40, "start")  # HA restarts: helpers hold the state
+    assert (sim.s[ZMODE], sim.s[FLAG], sim.zcalls) == ("Stopped", "on", [])
+    sim.tick(EV, 90, "start")  # HA was down across the end
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Eco", "off")
+
+
+def test_seq_event_unavailable_restores_after_the_stored_end(autos):
+    sim = stopped_for_the_session(autos)
+    sim.s[PD] = "unavailable"
+    sim.fake.a[PD] = {}
+    sim.tick(EV, 40)
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Stopped", "on")  # before the stored end
+    sim.tick(EV, 75)
+    assert (sim.s[ZMODE], sim.s[FLAG]) == ("Eco", "off")
+
+
+def test_seq_overdue_alert_comes_before_the_restore_and_day_rate_check_after(autos):
+    sim = stopped_for_the_session(autos)
+    sim.tick(EV, 85)  # 15 min after the end
+    assert "iog_zappi_restore" in sim.phone and sim.s[ZMODE] == "Eco"
+    assert "iog_zappi_day_rate" in sim.phone  # the car draws 500 W at the day rate
+    sim = stopped_for_the_session(autos)
+    sim.s[ZPOW] = "0"
+    sim.tick(EV, 71)
+    assert sim.phone == [] and sim.s[ZMODE] == "Eco"  # on time: no alert, no day-rate message
+
+
+def test_seq_crash_lost_flag_alerts_once_per_night(autos):
+    night = (23 * 60 + 45) - 15 * 60  # minutes after NOW (15:00) to 23:45
+    sim = zsim(autos, [session(-300, 60)], mode="Stopped")  # flag lost, session long over
+    sim.tick(EV, 30)
+    assert sim.phone == []  # daytime, no dispatch: no alert
+    sim.tick(EV, night)
+    assert set(sim.phone) == {"iog_zappi_orphan"}
+    sim.tick(EV, night + 5)
+    assert sim.phone == [] and sim.s[ZMODE] == "Stopped"  # alert only: never written
+    sim.tick(EV, night + 10)
+    assert sim.phone == []
+    # a dispatch in the day is its own alert
+    sim = zsim(autos, [session(-300, 60)], mode="Stopped", dispatch="on")
+    sim.tick(EV, 30)
+    assert set(sim.phone) == {"iog_zappi_orphan"}
+    sim.tick(EV, 35)
+    assert sim.phone == []
+
+
+# ---- join and Power Up: memory and ONE session ------------------------------------------------
+
+
+def join_sim(autos, offers, join_ok=()):
+    attrs = {PD: {"available_events": offers, "joined_events": [], "offers": offers}}
+    sim = Sim(autos, {PD: "x", "input_text.iog_power_down_last_code": ""}, attrs)
+    sim.join_ok = set(join_ok)
+    return sim
+
+
+JOIN = "iog_power_down_join"
+
+
+def test_join_wait_template_matches_a_numeric_id(autos):
+    wait = next(d for d in walk(autos[JOIN]["actions"]) if "wait_template" in d)["wait_template"]
+    attrs = {PD: {"joined_events": [{"id": 9547, "start": at(60), "end": at(120)}]}}
+    fake = Fake(attrs=attrs)
+    for sid in (9547, "9547"):  # HA turns the numeric string into an int
+        assert fake.truth(wait, {"sid": sid}) is True
+    assert fake.truth(wait, {"sid": 9548}) is False
+
+
+def test_join_memory_alternating_offers_are_announced_once(autos):
+    offers = [offer("A", 9547, 60), offer("B", 9548, 180)]
+    sim = join_sim(autos, offers, join_ok={"A", "B"})
+    sim.tick(JOIN, 0)
+    assert set(sim.phone) == {"iog_power_down_A", "iog_power_down_B"}
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:A,joined:B"
+    for m in (15, 30, 45):
+        sim.tick(JOIN, m)
+        assert sim.phone == [], m
+
+
+def test_join_failure_is_announced_once_but_retried_quietly(autos):
+    offers = [offer("A", 9547, 60), offer("B", 9548, 180)]
+    sim = join_sim(autos, offers, join_ok=())
+    sim.tick(JOIN, 0)
+    assert sim.s["input_text.iog_power_down_last_code"] == "failed:A,failed:B"
+    for m in (15, 30, 45):
+        sim.tick(JOIN, m)
+        assert sim.phone == [], m  # no new message
+    sim.join_ok = {"A"}  # later the join works: now "joined" is announced once
+    sim.tick(JOIN, 50)
+    assert "iog_power_down_A" in sim.phone
+    assert "joined:A" in sim.s["input_text.iog_power_down_last_code"]
+    sim.tick(JOIN, 55)
+    assert sim.phone == []
+
+
+def test_join_and_power_up_memory_stays_inside_100_characters(autos):
+    offers = [offer(f"EVENT_LONG_CODE_{i:03d}", 9000 + i, 60 + i) for i in range(12)]
+    sim = join_sim(autos, offers, join_ok={o["code"] for o in offers})
+    sim.tick(JOIN, 0)
+    mem = sim.s["input_text.iog_power_down_last_code"]
+    assert len(mem) <= 100 and mem.endswith("joined:EVENT_LONG_CODE_011")
+    assert all(t.startswith("joined:") for t in mem.split(","))  # whole codes only
+
+
+def test_power_up_memory_stays_inside_100_characters(autos):
+    sim = pu_sim(autos)
+    for i in range(12):  # one new session at a time, each with a long code
+        sim.fake.a[PU]["available_events"] = [pu_item(f"EVENT_LONG_CODE_{i:03d}", 60 + i)]
+        sim.tick("iog_power_up_notify", i * 5)
+        assert sim.phone, i
+    mem = sim.s["input_text.iog_power_up_last_code"]
+    assert len(mem) <= 100 and mem.endswith("c:EVENT_LONG_CODE_011")
+    assert all(t.startswith("c:EVENT_LONG_CODE_") for t in mem.split(","))  # whole codes only
+
+
+PUN = "iog_power_up_notify"
+UNTIL = "input_datetime.iog_power_up_until"
+DEADLINE = "input_datetime.iog_power_up_deadline"
+JOINED = "input_boolean.iog_power_up_joined"
+DEFAULT_TS = 946684800.0
+
+
+def pu_item(code="PU_1", start_min=60, length=60):
+    return {
+        "code": code,
+        "start": at(start_min),
+        "end": at(start_min + length),
+        "duration_in_minutes": length,
+    }
+
+
+def pu_sim(autos, events=(), available=(), joined="off", until=DEFAULT_TS, deadline=DEFAULT_TS):
+    attrs = {
+        PU: {"events": list(events), "available_events": list(available)},
+        UNTIL: {"timestamp": until},
+        DEADLINE: {"timestamp": deadline},
+    }
+    sim = Sim(autos, {JOINED: joined, "input_text.iog_power_up_last_code": ""}, attrs)
+    sim.fake.c[JOINED] = NOW
+    return sim
+
+
+def stored(sim):
+    return sim.fake.a[UNTIL]["timestamp"]
+
+
+def test_power_up_two_sessions_alternate_and_are_announced_once_each(autos):
+    a, b = pu_item("A", 60), pu_item("B", 180)
+    sim = pu_sim(autos, available=[a, b])
+    sim.tick(PUN, 0)
+    assert sim.phone.count(sim.phone[0]) == 3 and set(sim.phone) == {"iog_power_up_A"}
+    sim.tick(PUN, 5)
+    assert set(sim.phone) == {"iog_power_up_B"}
+    for m in (10, 15, 20, 25, 30):
+        sim.tick(PUN, m)
+        assert sim.phone == [], m
+    assert sim.s["input_text.iog_power_up_last_code"] == "c:A,c:B"
+
+
+@pytest.mark.parametrize("ev", [None, [], [pu_item("P", -30)]])
+def test_power_up_nothing_to_announce(autos, ev):
+    sim = pu_sim(autos)
+    sim.fake.a[PU] = {"events": ev, "available_events": ev}
+    sim.tick(PUN, 0)
+    assert sim.phone == []
+
+
+def test_power_up_notice_honours_switches(autos):
+    for sw in ("iog_off_power_up", "iog_off_all"):
+        sim = pu_sim(autos, available=[pu_item()])
+        sim.s[f"input_boolean.{sw}"] = "on"
+        sim.tick(PUN, 0)
+        assert sim.phone == []
+
+
+def test_power_up_switch_covers_one_session_only(autos):
+    a = pu_item("A", 10, 60)  # 15:10-16:10
+    b = pu_item("B", 30, 60)  # B is listed before A ends
+    sim = pu_sim(autos, events=[a, b], joined="on", until=NOW.timestamp() - 5000)  # stale end
+    sim.tick(PUN, 0, "joined_on")  # turning on clears the stale end, starts the deadline
+    assert (
+        stored(sim) == DEFAULT_TS and sim.fake.a[DEADLINE]["timestamp"] == NOW.timestamp() + 86400
+    )
+    sim.tick(PUN, 5)
+    assert stored(sim) == ha_as_timestamp(a["end"])  # the EARLIEST session's end, once
+    sim.tick(PUN, 40)  # B is current, A is current: nothing changes
+    assert stored(sim) == ha_as_timestamp(a["end"]) and sim.s[JOINED] == "on"
+    sim.tick(PUN, 71)  # A is over (B still running)
+    assert sim.s[JOINED] == "off" and stored(sim) == DEFAULT_TS
+    assert sim.fake.a[DEADLINE]["timestamp"] == DEFAULT_TS
+
+
+def test_power_up_ha_down_across_the_end_switches_off_on_start(autos):
+    a = pu_item("A", 10, 60)
+    sim = pu_sim(autos, events=[a], joined="on")
+    sim.tick(PUN, 5)
+    assert stored(sim) == ha_as_timestamp(a["end"])
+    sim.tick(PUN, 400, "start")  # HA was down for hours
+    assert sim.s[JOINED] == "off" and stored(sim) == DEFAULT_TS
+
+
+def test_power_up_24h_deadline_survives_restarts_and_is_not_a_session_end(autos):
+    sim = pu_sim(autos, joined="on")  # on, no session ever known
+    sim.tick(PUN, 0, "joined_on")
+    dl = sim.fake.a[DEADLINE]["timestamp"]
+    assert dl == NOW.timestamp() + 86400 and stored(sim) == DEFAULT_TS
+    sim.tick(PUN, 600, "start")  # restart: the deadline is kept, not restarted
+    assert sim.fake.a[DEADLINE]["timestamp"] == dl and sim.s[JOINED] == "on"
+    sim.tick(PUN, 24 * 60 + 5)
+    assert sim.s[JOINED] == "off" and sim.fake.a[DEADLINE]["timestamp"] == DEFAULT_TS
+
+
+def test_power_up_deadline_started_when_no_trigger_was_seen(autos):
+    sim = pu_sim(autos, joined="on")
+    sim.tick(PUN, 0)
+    assert sim.fake.a[DEADLINE]["timestamp"] == NOW.timestamp() + 86400
+
+
+def test_power_up_switch_off_by_hand_clears_the_helpers(autos):
+    a = pu_item("A", 10, 60)
+    sim = pu_sim(
+        autos,
+        events=[a],
+        joined="on",
+        until=ha_as_timestamp(a["end"]),
+        deadline=NOW.timestamp() + 99,
+    )
+    sim.s[JOINED] = "off"
+    sim.tick(PUN, 3, "joined_off")
+    assert stored(sim) == DEFAULT_TS and sim.fake.a[DEADLINE]["timestamp"] == DEFAULT_TS
+
+
+def test_power_up_changed_ts_variable_is_gone(autos):
+    assert "changed_ts" not in vars_of(autos[PUN]) and "last_changed" not in json.dumps(autos[PUN])
+
+
+# ---- structure ------------------------------------------------------------------------------
+
+
+def test_ids_are_unique_across_both_files():
+    ids = [a["id"] for p in (GUARD_PATH, SS_PATH) for a in load(p).values()]
+    assert len(ids) == len(set(ids)) == 8
+
+
+def test_all_automations_have_a_mode_and_files_are_lf():
+    for p in (GUARD_PATH, SS_PATH):
+        assert b"\r" not in p.read_bytes()
+        assert all(a.get("mode") for a in load(p).values())
+
+
+LIVE = {  # entity ids read from the live HA snapshot (22-12-26); placeholders keep it public
+    "binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching",
+    "event.octopus_energy_<octopus_account>_octoplus_power_down_events",
+    "sensor.octopus_energy_<octopus_account>_octoplus_points",
+    "input_boolean.iog_offwindow_owned",
+    "input_boolean.iog_offwindow_user_stop",
+    "input_number.iog_night_start_soc",
+    "input_select.iog_force_duration",
+    "number.givtcp_sd2145g043_battery_charge_rate",
+    "number.givtcp_sd2145g043_battery_discharge_rate",
+    "number.givtcp_sd2145g043_battery_power_reserve",
+    "number.givtcp_sd2145g043_target_soc",
+    "select.givtcp_sd2145g043_force_charge",
+    "select.givtcp_sd2145g043_force_export",
+    "select.givtcp_sd2145g043_mode",
+    "select.givtcp_sd2145g043_temp_pause_charge",
+    "select.givtcp_sd2145g043_temp_pause_discharge",
+    "select.myenergi_zappi_16103438_charge_mode",
+    "sensor.givtcp_sd2145g043_soc",
+    "sensor.myenergi_zappi_16103438_plug_status",
+    "sensor.myenergi_zappi_16103438_power_ct_internal_load",
+    "switch.givtcp_sd2145g043_enable_charge_schedule",
+    "switch.givtcp_sd2145g043_enable_discharge_schedule",
+    "time.givtcp_sd2145g043_charge_end_time_slot_1",
+    "time.givtcp_sd2145g043_charge_start_time_slot_1",
+    "time.givtcp_sd2145g043_discharge_end_time_slot_1",
+    "time.givtcp_sd2145g043_discharge_end_time_slot_2",
+    "time.givtcp_sd2145g043_discharge_start_time_slot_1",
+    "time.givtcp_sd2145g043_discharge_start_time_slot_2",
+}
+# Disabled in the registry; ha_inverter_card.py enables it (disabled_by "integration" only).
+ENABLED_BY_SCRIPT = {"event.octopus_energy_<octopus_account>_octoplus_power_up_events"}
+SERVICES = {"select_option", "set_value", "turn_on", "turn_off", "set_datetime"}
+
+
+def helper_ids():
+    out = set()
+    for f in (ROOT / "ha" / "helpers").glob("*.yaml"):
+        domain = f.stem.split("_saving_sessions")[0] if "saving_sessions" in f.stem else None
+        data = yaml.safe_load(f.read_text(encoding="utf-8"))
+        if domain:
+            out |= {f"{domain}.{k}" for k in data}
+        else:  # one helper per file: input_boolean_<id>.yaml
+            m = re.match(r"(input_[a-z]+)_", f.stem)
+            out |= {f"{m.group(1)}.{k}" for k in data}
+    return out
+
+
+def test_every_entity_id_exists_live_or_is_a_defined_helper():
+    pattern = re.compile(
+        r"\b((?:sensor|binary_sensor|select|number|time|switch|event|calendar|input_[a-z]+)\.[a-z0-9_<>]+)"
+    )
+    known = LIVE | ENABLED_BY_SCRIPT | helper_ids()
+    for p in (GUARD_PATH, SS_PATH, ROOT / "ha" / "dashboard" / "inverter-controls.yaml"):
+        for eid in set(pattern.findall(p.read_text(encoding="utf-8"))):
+            if eid.split(".", 1)[1] in SERVICES:
+                continue
+            assert eid in known, f"{p.name}: {eid} is neither live nor a helper"
+
+
+def test_helper_files_define_what_the_card_script_creates():
+    spec = importlib.util.spec_from_file_location(
+        "ha_inverter_card", ROOT / "scripts" / "ha_inverter_card.py"
+    )
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    want = {f"{d}.{i}" for d, ids in mod.SS_HELPERS.items() for i in ids}
+    assert want <= helper_ids()
+    conf = mod.load_yaml("helpers/input_number_saving_sessions.yaml")
+    assert conf["iog_reserve_soc"]["x_default"] == 10
+    assert conf["iog_session_load_kw"]["x_default"] == 1.8
+    assert all(
+        v["x_default"] is False
+        for v in mod.load_yaml("helpers/input_boolean_saving_sessions.yaml").values()
+    )
+
+
+def test_no_real_account_or_device_value_in_the_repo_files():
+    for p in (GUARD_PATH, SS_PATH, ROOT / "ha" / "dashboard" / "inverter-controls.yaml"):
+        text = p.read_text(encoding="utf-8")
+        assert "<octopus_account>" in text and not re.search(r"octopus_energy_a_[0-9a-f]{8}", text)
+        assert not re.search(r"octopus_energy_00000000", text)

@@ -1,0 +1,792 @@
+# =============================================================================
+# IOG Saving Sessions - Octopus Power Down / Power Up + battery reserve (IOG-30)
+# =============================================================================
+# WHAT IT DOES (ADR 0006)
+#   iog_power_down_join       joins every Power Down session that is offered.
+#   iog_reserve_manager       the ONLY writer of the battery reserve. Holds a
+#                             higher reserve before a joined session so the
+#                             battery has charge left for it. Releases at the start.
+#                             iog_off_power_down alone: no hold, the base is kept.
+#                             iog_off_all: a running hold is released to the base
+#                             (retried until read back), then NOTHING is written.
+#   iog_power_down_ev_block   during a joined Power Down session it sets the
+#                             Zappi to Stopped, then puts the saved mode back.
+#   iog_power_up_notify       tells the owner about a Power Up session and keeps
+#                             input_boolean.iog_power_up_joined to ONE session: it
+#                             stores that session's end once (iog_power_up_until) and
+#                             switches off after it. A 24 h deadline
+#                             (iog_power_up_deadline) covers "on, no session known".
+#   The Power Up force charge and the guard change live in iog_battery_guard.yaml.
+#
+# OVERRIDE SWITCHES (input_boolean): "on" = that feature is OFF.
+#   A missing or unknown helper means the feature runs. iog_off_all stops all.
+#   Cleanup of state this file owns (a stopped Zappi, a held reserve) runs
+#   whatever the switches say.
+#
+# ENTITY IDS
+#   <octopus_account> is the account part of the Octopus entity ids (a_xxxxxxxx).
+#   scripts/ha_push_automations.py --octopus-account substitutes it.
+#   Power Down events: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+#   Power Up events:   event.octopus_energy_<octopus_account>_octoplus_power_up_events
+#   Reserve (GivTCP):  number.givtcp_sd2145g043_battery_power_reserve
+#   Zappi mode:        select.myenergi_zappi_16103438_charge_mode
+# -----------------------------------------------------------------------------
+
+- alias: "IOG Power Down - join sessions"
+  id: iog_power_down_join
+  description: >-
+    Join every offered Octopus Power Down session that starts in the future.
+    Keeps retrying quietly until the session starts. One phone message per code
+    for joined and one for failed.
+  mode: single
+  max_exceeded: silent
+
+  triggers:
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+    - trigger: homeassistant
+      event: start
+    - trigger: time_pattern
+      minutes: "/15"
+
+  conditions:
+    - condition: template
+      value_template: >-
+        {{ not is_state('input_boolean.iog_off_all', 'on')
+           and not is_state('input_boolean.iog_off_auto_join', 'on') }}
+
+  actions:
+    - variables:
+        # Offered sessions that start later and are not in joined_events (match by id).
+        todo: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set jids = namespace(v=[]) -%}
+          {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+          {%- set jids.v = jids.v + [j['id'] | string] -%}
+          {%- endfor -%}
+          {%- set ns = namespace(out=[]) -%}
+          {%- for a in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'available_events') or [] -%}
+          {%- set s = as_timestamp(a['start'], none) -%}
+          {%- set code = (a['code'] or '') | string | trim -%}
+          {%- if s is not none and s > t and code != '' and (a['id'] | string) not in jids.v -%}
+          {%- set ns.out = ns.out + [{'code': code, 'id': a['id'] | string, 'start': s, 'points': a['octopoints_per_kwh'] or 0}] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.out }}
+    - repeat:
+        for_each: "{{ todo }}"
+        sequence:
+          - variables:
+              code: "{{ repeat.item.code }}"
+              sid: "{{ repeat.item.id }}"
+              when: "{{ repeat.item.start | timestamp_custom('%H:%M') }}"
+              points: "{{ repeat.item.points }}"
+          - action: octopus_energy.join_octoplus_power_down_session_event
+            continue_on_error: true
+            target:
+              entity_id: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+            data:
+              event_code: "{{ code }}"
+          - wait_template: &iog_joined_tpl >-
+              {%- set ns = namespace(f=false) -%}
+              {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+              {%- if (j['id'] | string) == (sid | string) -%}{%- set ns.f = true -%}{%- endif -%}
+              {%- endfor -%}
+              {{ ns.f }}
+            timeout: "00:20:00"
+            continue_on_timeout: true
+          - variables:
+              joined_ok: *iog_joined_tpl
+              last: "{{ states('input_text.iog_power_down_last_code') }}"
+          - choose:
+              - conditions:
+                  - condition: template
+                    value_template: "{{ joined_ok and ('joined:' ~ code) not in (last | string).split(',') }}"
+                sequence:
+                  # Memory of the last few codes: a comma list inside the 100 character limit.
+                  - variables:
+                      tok: "joined:{{ code }}"
+                      new_mem: &iog_mem_tpl >-
+                        {%- set ns = namespace(l=((last | string).split(',') if (last | string) != '' else []) + [tok]) -%}
+                        {%- for i in range(12) -%}
+                        {%- if (ns.l | join(',') | length) > 100 and ns.l | length > 1 -%}{%- set ns.l = ns.l[1:] -%}{%- endif -%}
+                        {%- endfor -%}
+                        {{ ns.l | join(',') }}
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.iog_power_down_last_code
+                    data:
+                      value: "{{ new_mem }}"
+                  - variables:
+                      notify_id: "iog_power_down_{{ code }}"
+                      notify_title: "Power Down session joined"
+                      notify_message: "Joined the Power Down session at {{ when }} ({{ points }} points per kWh). Use as little grid power as you can."
+                  - &iog_ss_notify
+                    sequence:
+                      - action: persistent_notification.create
+                        data:
+                          notification_id: "{{ notify_id }}"
+                          title: "{{ notify_title }}"
+                          message: "{{ notify_message }}"
+                      - action: notify.mobile_app_tonys_iphone_16e
+                        continue_on_error: true
+                        data:
+                          title: "{{ notify_title }}"
+                          message: "{{ notify_message }}"
+                          data:
+                            tag: "{{ notify_id }}"
+                      - action: notify.mobile_app_tonys_iphone_se
+                        continue_on_error: true
+                        data:
+                          title: "{{ notify_title }}"
+                          message: "{{ notify_message }}"
+                          data:
+                            tag: "{{ notify_id }}"
+                      - action: notify.mobile_app_tonys_ipad_pro_2
+                        continue_on_error: true
+                        data:
+                          title: "{{ notify_title }}"
+                          message: "{{ notify_message }}"
+                          data:
+                            tag: "{{ notify_id }}"
+              - conditions:
+                  - condition: template
+                    value_template: "{{ not joined_ok and ('failed:' ~ code) not in (last | string).split(',') }}"
+                sequence:
+                  - variables:
+                      tok: "failed:{{ code }}"
+                      new_mem: *iog_mem_tpl
+                  - action: input_text.set_value
+                    target:
+                      entity_id: input_text.iog_power_down_last_code
+                    data:
+                      value: "{{ new_mem }}"
+                  - variables:
+                      notify_id: "iog_power_down_{{ code }}"
+                      notify_title: "Power Down join FAILED"
+                      notify_message: "Could not join the Power Down session at {{ when }}. It keeps trying until the session starts. Join it in the Octopus app if you want the points."
+                  - *iog_ss_notify
+
+- alias: "IOG Reserve manager - hold battery charge before a joined session"
+  id: iog_reserve_manager
+  description: >-
+    The only writer of the GivEnergy battery reserve. Base reserve normally; a
+    higher reserve before a joined Power Down session, never above the SOC and
+    never lowered as the SOC falls. Released at the session start.
+  mode: restart
+
+  triggers:
+    - trigger: time_pattern
+      minutes: "/5"
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+    - trigger: homeassistant
+      event: start
+    - trigger: state
+      entity_id:
+        - input_number.iog_reserve_soc
+        - input_boolean.iog_off_all
+        - input_boolean.iog_off_power_down
+
+  actions:
+    - variables:
+        now_ts: "{{ as_timestamp(now()) }}"
+        base: "{{ states('input_number.iog_reserve_soc') | float(none) }}"
+        soc: "{{ states('sensor.givtcp_sd2145g043_soc') | float(none) }}"
+        cur: "{{ states('number.givtcp_sd2145g043_battery_power_reserve') | float(none) }}"
+        load: "{{ states('input_number.iog_session_load_kw') | float(1.8) }}"
+        # off_all / off_power_down switch the HOLD off. off_power_down alone keeps the
+        # base; off_all releases a running hold, then writes nothing (owner has control).
+        all_off: "{{ is_state('input_boolean.iog_off_all', 'on') }}"
+        allowed: >-
+          {{ not is_state('input_boolean.iog_off_all', 'on')
+             and not is_state('input_boolean.iog_off_power_down', 'on') }}
+        ev_known: >-
+          {{ states('event.octopus_energy_<octopus_account>_octoplus_power_down_events') not in ['unknown', 'unavailable']
+             and state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') is iterable
+             and state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') is not string }}
+        hold_until_ts: "{{ state_attr('input_datetime.iog_hold_until', 'timestamp') | float(0) }}"
+        # A hold is pending release while iog_hold_until holds a real time (after 2001);
+        # it is reset to 2000-01-01 only after the reserve reads back at the base.
+        pending: "{{ hold_until_ts > 1000000000 }}"
+        # Next joined session that starts within 12 h: [start timestamp, hours].
+        sess: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set ns = namespace(s=none, h=0) -%}
+          {%- if ev_known -%}
+          {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+          {%- set s = as_timestamp(j['start'], none) -%}
+          {%- set e = as_timestamp(j['end'], none) -%}
+          {%- if s is not none and e is not none and s > t and s - t <= 43200 and e > s and (ns.s is none or s < ns.s) -%}
+          {%- set ns.s = s -%}{%- set ns.h = (e - s) / 3600 -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ [ns.s, ns.h] }}
+        sess_start: "{{ sess[0] }}"
+        sess_h: "{{ sess[1] }}"
+        # Event entity gone while a hold may run: keep the reserve until the known start.
+        freeze: "{{ allowed and not ev_known and hold_until_ts > now_ts }}"
+        hold_level: >-
+          {%- if base is none or sess_start is none -%}{{ none }}
+          {%- else -%}{{ [base | int, [95, base + ((sess_h * load / 16.384 * 100) | round(0, 'ceil')) + 5] | min | int] | max }}
+          {%- endif -%}
+        target: "{{ hold_level if (allowed and hold_level is not none) else base }}"
+        # Write rule: lower at once; raise only up to the SOC; never ratchet down.
+        write_val: >-
+          {%- if freeze or base is none or soc is none or cur is none or target is none or (all_off and not pending) -%}{{ none }}
+          {%- elif target < cur -%}{{ target | int }}
+          {%- elif all_off -%}{{ none }}
+          {%- else -%}{%- set cand = [target | int, soc | int] | min -%}{{ cand if cand > cur else none }}
+          {%- endif -%}
+    # A hold must never outlive the known session start: record it.
+    - if:
+        - condition: template
+          value_template: "{{ allowed and sess_start is not none and (hold_until_ts - sess_start) | abs > 1 }}"
+      then:
+        - action: input_datetime.set_datetime
+          continue_on_error: true
+          target:
+            entity_id: input_datetime.iog_hold_until
+          data:
+            timestamp: "{{ sess_start | int }}"
+    - if:
+        - condition: template
+          value_template: "{{ write_val is not none }}"
+      then:
+        - action: number.set_value
+          continue_on_error: true
+          target:
+            entity_id: number.givtcp_sd2145g043_battery_power_reserve
+          data:
+            value: "{{ write_val | int }}"
+        - wait_template: "{{ states('number.givtcp_sd2145g043_battery_power_reserve') | float(-1) == write_val | float(-2) }}"
+          timeout: "00:01:00"
+          continue_on_timeout: true
+        - choose:
+            - conditions:
+                - condition: template
+                  value_template: "{{ states('number.givtcp_sd2145g043_battery_power_reserve') | float(-1) != write_val | float(-2) }}"
+              sequence:
+                # The next 5-minute tick tries again.
+                - action: persistent_notification.create
+                  data:
+                    notification_id: iog_reserve_manager
+                    title: "IOG reserve manager"
+                    message: >-
+                      The battery reserve write failed: wanted {{ write_val }}%, the inverter reads
+                      {{ states('number.givtcp_sd2145g043_battery_power_reserve') }}%. It tries again in 5 min.
+          default:
+            - action: persistent_notification.dismiss
+              data:
+                notification_id: iog_reserve_manager
+            - action: logbook.log
+              data:
+                name: IOG Reserve manager
+                message: >-
+                  reserve {{ cur | int }}% -> {{ write_val | int }}%
+                  ({{ 'hold for the session at ' ~ (sess_start | timestamp_custom('%H:%M')) ~ ', target ' ~ (target | int) ~ '%'
+                      if (allowed and sess_start is not none) else 'base ' ~ (base | int) ~ '%' }}, SOC {{ soc | int }}%)
+    # Release done: forget the hold only after the reserve reads back at or below the base.
+    - if:
+        - condition: template
+          value_template: >-
+            {{ pending and not freeze and not (allowed and sess_start is not none)
+               and base is not none and states('number.givtcp_sd2145g043_battery_power_reserve') | float(none) is not none
+               and states('number.givtcp_sd2145g043_battery_power_reserve') | float(none) <= base }}
+      then:
+        - action: input_datetime.set_datetime
+          continue_on_error: true
+          target:
+            entity_id: input_datetime.iog_hold_until
+          data:
+            datetime: "2000-01-01 00:00:00"
+
+- alias: "IOG Power Down - stop the Zappi during a joined session"
+  id: iog_power_down_ev_block
+  description: >-
+    During a joined Power Down session with a car plugged in, set the Zappi to
+    Stopped (saving its mode). Put the saved mode back when the session ends.
+  mode: single
+  max_exceeded: silent
+
+  triggers:
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+    - trigger: state
+      entity_id: sensor.myenergi_zappi_16103438_plug_status
+    - trigger: state
+      entity_id:
+        - input_boolean.iog_off_all
+        - input_boolean.iog_off_power_down
+        - input_boolean.iog_off_ev_block
+      to: "on"
+    # IOG-30: stop only when it matters: a dispatch starts or the car draws power
+    - trigger: state
+      entity_id: binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching
+      to: "on"
+    - trigger: numeric_state
+      entity_id: sensor.myenergi_zappi_16103438_power_ct_internal_load
+      above: 200
+      for: "00:00:10"
+    - trigger: homeassistant
+      event: start
+    - trigger: time_pattern
+      minutes: "/5"
+
+  actions:
+    - variables:
+        now_ts: "{{ as_timestamp(now()) }}"
+        ev_known: >-
+          {{ states('event.octopus_energy_<octopus_account>_octoplus_power_down_events') not in ['unknown', 'unavailable']
+             and state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') is iterable
+             and state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') is not string }}
+        # Current joined session: [active, start, end].
+        act: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set ns = namespace(a=false, s=none, e=none) -%}
+          {%- if ev_known -%}
+          {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+          {%- set s = as_timestamp(j['start'], none) -%}
+          {%- set e = as_timestamp(j['end'], none) -%}
+          {%- if s is not none and e is not none and s <= t < e -%}{%- set ns.a = true -%}{%- set ns.s = s -%}{%- set ns.e = e -%}{%- endif -%}
+          {%- endfor -%}
+          {%- endif -%}
+          {{ [ns.a, ns.s, ns.e] }}
+        active: "{{ act[0] }}"
+        a_start: "{{ act[1] }}"
+        a_end: "{{ act[2] }}"
+        key: "{{ a_start | int(0) }}"
+        allowed: >-
+          {{ not is_state('input_boolean.iog_off_all', 'on')
+             and not is_state('input_boolean.iog_off_power_down', 'on')
+             and not is_state('input_boolean.iog_off_ev_block', 'on') }}
+        dispatch: "{{ states('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching') }}"
+        zappi_raw: "{{ states('sensor.myenergi_zappi_16103438_power_ct_internal_load') }}"
+        zappi_known: "{{ is_number(zappi_raw) }}"
+        zappi_w: "{{ zappi_raw | float(0) }}"
+        mode: "{{ states('select.myenergi_zappi_16103438_charge_mode') }}"
+        plug: "{{ states('sensor.myenergi_zappi_16103438_plug_status') }}"
+        flag: "{{ is_state('input_boolean.iog_zappi_stopped', 'on') }}"
+        saved: "{{ states('input_select.iog_zappi_saved_mode') }}"
+        skip: "{{ states('input_text.iog_ev_block_skip') }}"
+        # iog_ev_block_skip holds ONE of: "ok:<key>" (Stopped was read back for the session
+        # that started at <key>), "skip:<key>" (the owner changed the mode: not stopped
+        # again in that session), "alert:<night>" (orphan alert sent), or empty.
+        has_marker: "{{ (skip | string).startswith('ok:') }}"
+        marker_ok: "{{ (skip | string) == 'ok:' ~ key }}"
+        restore_at_ts: "{{ state_attr('input_datetime.iog_ev_restore_at', 'timestamp') | float(0) }}"
+        overdue: "{{ now_ts - restore_at_ts > 600 }}"
+        night: "{{ now().hour * 60 + now().minute >= 1410 or now().hour * 60 + now().minute < 330 }}"
+        alert_key: "alert:{{ (now_ts - 19800) | timestamp_custom('%Y-%m-%d') }}:{{ 'd' if dispatch == 'on' else 'n' }}"
+        # A missing helper must not stop the run: guard the state object.
+        flag_age: >-
+          {%- set o = states.input_boolean.iog_zappi_stopped -%}
+          {{ now_ts - as_timestamp(o.last_changed, now_ts) if (flag and o is not none) else 0 }}
+    - choose:
+        # OWNER CHANGED THE MODE by hand during the session: respect it, do not stop again.
+        # Only after Stopped was really read back (the marker): a failed stop is not an owner change.
+        - conditions:
+            - condition: template
+              value_template: >-
+                {{ flag and allowed and ev_known and active and marker_ok
+                   and mode in ['Fast', 'Eco', 'Eco+'] and flag_age > 300 }}
+          sequence:
+            - action: input_boolean.turn_off
+              target:
+                entity_id: input_boolean.iog_zappi_stopped
+            - action: input_select.select_option
+              target:
+                entity_id: input_select.iog_zappi_saved_mode
+              data:
+                option: "none"
+            - action: input_text.set_value
+              target:
+                entity_id: input_text.iog_ev_block_skip
+              data:
+                value: "skip:{{ key }}"
+            - action: logbook.log
+              data:
+                name: IOG Power Down
+                message: "Zappi mode changed by hand to {{ mode }}: not stopped again in this session"
+        # RESEND: flag on, session running, but Stopped was never read back. Send Stopped
+        # again (a failed or lagging stop), or record the marker if it now reads Stopped.
+        - conditions:
+            - condition: template
+              value_template: >-
+                {{ flag and allowed and ev_known and active and not marker_ok
+                   and mode in ['Fast', 'Eco', 'Eco+', 'Stopped'] }}
+          sequence:
+            - if:
+                - condition: template
+                  value_template: "{{ mode != 'Stopped' }}"
+              then:
+                - action: select.select_option
+                  continue_on_error: true
+                  target:
+                    entity_id: select.myenergi_zappi_16103438_charge_mode
+                  data:
+                    option: "Stopped"
+                - wait_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') == 'Stopped' }}"
+                  timeout: "00:03:00"
+                  continue_on_timeout: true
+            - if:
+                - condition: template
+                  value_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') == 'Stopped' }}"
+              then:
+                - action: input_text.set_value
+                  target:
+                    entity_id: input_text.iog_ev_block_skip
+                  data:
+                    value: "ok:{{ key }}"
+              else:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: iog_zappi_stop
+                    title: "IOG Power Down"
+                    message: "The Zappi did not accept Stopped during the session. It reads {{ states('select.myenergi_zappi_16103438_charge_mode') }}. It tries again in 5 min."
+        # RESTORE: no joined session now, a switch is on, or the event entity is
+        # gone and the stored session end has passed.
+        - conditions:
+            - condition: template
+              value_template: >-
+                {{ flag and (not allowed or (ev_known and not active)
+                             or (not ev_known and restore_at_ts <= now_ts)) }}
+          sequence:
+            - variables:
+                target_mode: "{{ saved if saved in ['Fast', 'Eco', 'Eco+'] else 'Fast' }}"
+            # Overdue alert FIRST (before the restore call: the run may abort at the call).
+            - if:
+                - condition: template
+                  value_template: "{{ overdue and mode == 'Stopped' }}"
+              then:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: iog_zappi_restore
+                    title: "Zappi still STOPPED"
+                    message: "The Zappi is still Stopped more than 10 min after the session. The car will not charge. It tries to restore {{ target_mode }} now."
+                - variables:
+                    notify_id: iog_zappi_restore
+                    notify_title: "Zappi still STOPPED"
+                    notify_message: "The Zappi is still Stopped more than 10 min after the session. The car will not charge. It tries to restore {{ target_mode }} now."
+                - *iog_ss_notify
+            # Send the saved mode when it reads Stopped, or when Stopped was never read back
+            # (a late Stop must not win).
+            - if:
+                - condition: template
+                  value_template: >-
+                    {{ mode not in ['unknown', 'unavailable'] and (mode == 'Stopped' or not has_marker) }}
+              then:
+                - action: select.select_option
+                  continue_on_error: true
+                  target:
+                    entity_id: select.myenergi_zappi_16103438_charge_mode
+                  data:
+                    option: "{{ target_mode }}"
+                - wait_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') not in ['Stopped', 'unknown', 'unavailable'] }}"
+                  timeout: "00:03:00"
+                  continue_on_timeout: true
+            - choose:
+                # Verified: only now the flag goes off.
+                - conditions:
+                    - condition: template
+                      value_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') not in ['Stopped', 'unknown', 'unavailable'] }}"
+                  sequence:
+                    - action: input_boolean.turn_off
+                      target:
+                        entity_id: input_boolean.iog_zappi_stopped
+                    - action: input_select.select_option
+                      target:
+                        entity_id: input_select.iog_zappi_saved_mode
+                      data:
+                        option: "none"
+                    - if:
+                        - condition: template
+                          value_template: "{{ has_marker }}"
+                      then:
+                        - action: input_text.set_value
+                          target:
+                            entity_id: input_text.iog_ev_block_skip
+                          data:
+                            value: ""
+                    - action: persistent_notification.dismiss
+                      data:
+                        notification_id: iog_zappi_restore
+                    - action: logbook.log
+                      data:
+                        name: IOG Power Down
+                        message: "Zappi mode restored ({{ states('select.myenergi_zappi_16103438_charge_mode') }})"
+                    # The flag is clear. 10 min later: is the car charging at the day rate?
+                    - delay: "00:10:00"
+                    - if:
+                        - condition: template
+                          value_template: >-
+                            {%- set m = now().hour * 60 + now().minute -%}
+                            {{ states('sensor.myenergi_zappi_16103438_power_ct_internal_load') | float(0) > 200
+                               and not is_state('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'on')
+                               and not (m >= 1410 or m < 330) }}
+                      then:
+                        - variables:
+                            notify_id: iog_zappi_day_rate
+                            notify_title: "Car charging at the day rate"
+                            notify_message: "The Zappi is charging the car after the Power Down session, outside the cheap window and with no dispatch. This is the day rate."
+                        - *iog_ss_notify
+              default:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: iog_zappi_restore
+                    title: "Zappi still STOPPED"
+                    message: "The Zappi mode did not come back from Stopped. The car will not charge. Set the mode by hand."
+                # A switch was turned on: say so on the phone at once (overdue is alerted above).
+                - if:
+                    - condition: template
+                      value_template: "{{ not allowed }}"
+                  then:
+                    - variables:
+                        notify_id: iog_zappi_restore
+                        notify_title: "Zappi still STOPPED"
+                        notify_message: "The Zappi mode did not come back from Stopped. The car will not charge. Set the mode by hand now."
+                    - *iog_ss_notify
+        # STOP: joined session running, car plugged in AND really charging (or a dispatch is on).
+        - conditions:
+            - condition: template
+              value_template: >-
+                {{ not flag and allowed and ev_known and active
+                   and plug not in ['EV Disconnected', 'unknown', 'unavailable']
+                   and ((zappi_known and zappi_w > 200) or dispatch == 'on')
+                   and mode in ['Fast', 'Eco', 'Eco+'] and (skip | string) != ('skip:' ~ key) }}
+          sequence:
+            # Save the mode, the end time, clear the marker and set the flag BEFORE the stop call.
+            - action: input_select.select_option
+              target:
+                entity_id: input_select.iog_zappi_saved_mode
+              data:
+                option: "{{ mode }}"
+            - action: input_datetime.set_datetime
+              target:
+                entity_id: input_datetime.iog_ev_restore_at
+              data:
+                timestamp: "{{ a_end | int }}"
+            - action: input_text.set_value
+              target:
+                entity_id: input_text.iog_ev_block_skip
+              data:
+                value: ""
+            - action: input_boolean.turn_on
+              target:
+                entity_id: input_boolean.iog_zappi_stopped
+            # Go on to the Stop call only if the flag really reads on.
+            - wait_template: "{{ is_state('input_boolean.iog_zappi_stopped', 'on') }}"
+              timeout: "00:00:30"
+              continue_on_timeout: true
+            - condition: template
+              value_template: "{{ is_state('input_boolean.iog_zappi_stopped', 'on') }}"
+            - action: select.select_option
+              continue_on_error: true
+              target:
+                entity_id: select.myenergi_zappi_16103438_charge_mode
+              data:
+                option: "Stopped"
+            - wait_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') == 'Stopped' }}"
+              timeout: "00:03:00"
+              continue_on_timeout: true
+            - if:
+                - condition: template
+                  value_template: "{{ states('select.myenergi_zappi_16103438_charge_mode') != 'Stopped' }}"
+              then:
+                - action: persistent_notification.create
+                  data:
+                    notification_id: iog_zappi_stop
+                    title: "IOG Power Down"
+                    message: "The Zappi did not accept Stopped during the session. It reads {{ states('select.myenergi_zappi_16103438_charge_mode') }}. It tries again in 5 min."
+              else:
+                - action: input_text.set_value
+                  target:
+                    entity_id: input_text.iog_ev_block_skip
+                  data:
+                    value: "ok:{{ key }}"
+                - action: logbook.log
+                  data:
+                    name: IOG Power Down
+                    message: "Zappi stopped for the session (was {{ mode }}); back at {{ a_end | timestamp_custom('%H:%M') }}"
+        # ALERT ONLY (no write): after a crash the helpers can be up to 15 min old, so the flag
+        # may be lost while the Zappi is still Stopped. One phone message per night/dispatch.
+        - conditions:
+            - condition: template
+              value_template: >-
+                {{ not flag and ev_known and not active and mode == 'Stopped'
+                   and plug not in ['EV Disconnected', 'unknown', 'unavailable']
+                   and (dispatch == 'on' or night) and (skip | string) != alert_key }}
+          sequence:
+            - action: input_text.set_value
+              target:
+                entity_id: input_text.iog_ev_block_skip
+              data:
+                value: "{{ alert_key }}"
+            - variables:
+                notify_id: iog_zappi_orphan
+                notify_title: "Zappi is STOPPED"
+                notify_message: "The Zappi is Stopped with a car plugged in, no Power Down session and a cheap rate now. The car will not charge. Set the mode by hand."
+            - *iog_ss_notify
+
+- alias: "IOG Power Up - notify and track opt-in"
+  id: iog_power_up_notify
+  description: >-
+    Tell the owner once per code about a Power Up session (opt in through the
+    Octopus email, then turn on input_boolean.iog_power_up_joined). The switch
+    covers ONE session: its end is stored once in iog_power_up_until, and the
+    switch goes off after it. A 24 h deadline covers "on with no session known".
+  mode: single
+  max_exceeded: silent
+
+  triggers:
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_up_events
+    - trigger: state
+      entity_id: input_boolean.iog_power_up_joined
+      to: "on"
+      id: joined_on
+    - trigger: state
+      entity_id: input_boolean.iog_power_up_joined
+      to: "off"
+      id: joined_off
+    - trigger: homeassistant
+      event: start
+    - trigger: time_pattern
+      minutes: "/5"
+
+  actions:
+    - variables:
+        now_ts: "{{ as_timestamp(now()) }}"
+        joined: "{{ is_state('input_boolean.iog_power_up_joined', 'on') }}"
+        last: "{{ states('input_text.iog_power_up_last_code') }}"
+        # Earliest future session whose code was not announced yet: a dict, or none.
+        new: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set seen = (last | string).split(',') -%}
+          {%- set ns = namespace(best=none) -%}
+          {%- for s in (state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or []) + (state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'available_events') or []) -%}
+          {%- set st = as_timestamp(s['start'], none) -%}
+          {%- set code = (s['code'] or '') | string | trim -%}
+          {%- if st is not none and st > t and code != '' and ('c:' ~ code) not in seen and (ns.best is none or st < ns.best['start']) -%}
+          {%- set ns.best = {'code': code, 'start': st} -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.best }}
+        until_ts: "{{ state_attr('input_datetime.iog_power_up_until', 'timestamp') | float(0) }}"
+        dl_ts: "{{ state_attr('input_datetime.iog_power_up_deadline', 'timestamp') | float(0) }}"
+        # The stored end / deadline are "real" after 2001; the 2000-01-01 default means none.
+        stored: "{{ until_ts > 1000000000 }}"
+        has_dl: "{{ dl_ts > 1000000000 }}"
+        # End of the EARLIEST current or future session in events[]; 0 = none.
+        next_end: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set ns = namespace(s=none, e=0) -%}
+          {%- for s in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or [] -%}
+          {%- set st = as_timestamp(s['start'], none) -%}
+          {%- set en = as_timestamp(s['end'], none) -%}
+          {%- if st is not none and en is not none and en > t and (ns.s is none or st < ns.s) -%}
+          {%- set ns.s = st -%}{%- set ns.e = en -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.e }}
+    # NEW SESSION: one message per code (a memory of the last few codes).
+    - if:
+        - condition: template
+          value_template: >-
+            {{ new is mapping and not is_state('input_boolean.iog_off_all', 'on')
+               and not is_state('input_boolean.iog_off_power_up', 'on') }}
+      then:
+        - variables:
+            tok: "c:{{ new.code }}"
+            new_mem: *iog_mem_tpl
+        - action: input_text.set_value
+          target:
+            entity_id: input_text.iog_power_up_last_code
+          data:
+            value: "{{ new_mem }}"
+        - variables:
+            notify_id: "iog_power_up_{{ new.code }}"
+            notify_title: "Power Up session"
+            notify_message: >-
+              A Power Up session starts at {{ new.start | timestamp_custom('%H:%M') }}.
+              Opt in through the Octopus email, then turn on "Power Up joined" in Home Assistant.
+              The house then charges the battery from the grid during the session.
+        - *iog_ss_notify
+    # The owner turned the switch on: forget any stale stored end, start the 24 h deadline.
+    - if:
+        - condition: trigger
+          id: joined_on
+      then:
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_until
+          data:
+            datetime: "2000-01-01 00:00:00"
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_deadline
+          data:
+            timestamp: "{{ (now_ts + 86400) | int }}"
+        - stop: "switch on: the next tick stores the session end"
+    # Store the end of the EARLIEST current or future session ONCE.
+    - if:
+        - condition: template
+          value_template: "{{ joined and not stored and next_end | float(0) > 0 }}"
+      then:
+        - action: input_datetime.set_datetime
+          continue_on_error: true
+          target:
+            entity_id: input_datetime.iog_power_up_until
+          data:
+            timestamp: "{{ next_end | int }}"
+    # On with no deadline yet (HA restarted, no trigger seen): start the 24 h deadline.
+    - if:
+        - condition: template
+          value_template: "{{ joined and not stored and not has_dl }}"
+      then:
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_deadline
+          data:
+            timestamp: "{{ (now_ts + 86400) | int }}"
+    # The stored end has passed: switch off and reset both helpers.
+    # Or: on for 24 h and no session end was ever stored.
+    - if:
+        - condition: template
+          value_template: >-
+            {{ joined and ((stored and now_ts > until_ts)
+                           or (not stored and has_dl and now_ts > dl_ts)) }}
+      then:
+        - action: input_boolean.turn_off
+          target:
+            entity_id: input_boolean.iog_power_up_joined
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_until
+          data:
+            datetime: "2000-01-01 00:00:00"
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_deadline
+          data:
+            datetime: "2000-01-01 00:00:00"
+        - action: logbook.log
+          data:
+            name: IOG Power Up
+            message: "Power Up joined switched off ({{ 'session over' if stored else 'no session known for 24 h' }})"
+    # Switch off (by hand or by us): leave nothing stale behind.
+    - if:
+        - condition: template
+          value_template: "{{ not joined and (stored or has_dl) }}"
+      then:
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_until
+          data:
+            datetime: "2000-01-01 00:00:00"
+        - action: input_datetime.set_datetime
+          target:
+            entity_id: input_datetime.iog_power_up_deadline
+          data:
+            datetime: "2000-01-01 00:00:00"

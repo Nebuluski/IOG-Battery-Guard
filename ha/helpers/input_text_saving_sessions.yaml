@@ -1,0 +1,19 @@
+# IOG-30 (ADR 0006): input_text helpers. Created by scripts/ha_inverter_card.py. `x_default` = value set after create, never `initial`.
+iog_power_down_last_code:
+  name: IOG Power Down last code
+  icon: mdi:text
+  min: 0
+  max: 100
+  x_default: ""
+iog_power_up_last_code:
+  name: IOG Power Up last code
+  icon: mdi:text
+  min: 0
+  max: 100
+  x_default: ""
+iog_ev_block_skip:
+  name: IOG Zappi stop skipped session
+  icon: mdi:text
+  min: 0
+  max: 100
+  x_default: ""

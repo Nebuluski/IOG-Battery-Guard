@@ -1,0 +1,38 @@
+# IOG-30 (ADR 0006): input_boolean helpers for Saving Sessions.
+# The iog_off_* switches: "on" = that feature is OFF. Created by scripts/ha_inverter_card.py. `x_default` = value set after create, never `initial`.
+iog_off_all:
+  name: IOG off - everything
+  icon: mdi:power-plug-off
+  x_default: false
+iog_off_guard:
+  name: IOG off - battery guard
+  icon: mdi:shield-off-outline
+  x_default: false
+iog_off_smart_charge:
+  name: IOG off - smart-slot charge
+  icon: mdi:battery-off-outline
+  x_default: false
+iog_off_power_down:
+  name: IOG off - Power Down (reserve, Zappi stop)
+  icon: mdi:flash-off
+  x_default: false
+iog_off_auto_join:
+  name: IOG off - auto join Power Down
+  icon: mdi:calendar-remove
+  x_default: false
+iog_off_ev_block:
+  name: IOG off - stop Zappi in Power Down
+  icon: mdi:ev-plug-type2
+  x_default: false
+iog_off_power_up:
+  name: IOG off - Power Up charge
+  icon: mdi:flash-triangle-outline
+  x_default: false
+iog_zappi_stopped:
+  name: IOG Zappi stopped by Power Down
+  icon: mdi:ev-station
+  x_default: false
+iog_power_up_joined:
+  name: IOG Power Up joined
+  icon: mdi:flash-alert-outline
+  x_default: false

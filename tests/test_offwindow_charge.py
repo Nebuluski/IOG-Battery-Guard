@@ -76,9 +76,16 @@ def test_offwindow_triggers(off):
     assert off["mode"] == "single"
 
 
-def test_offwindow_needs_dispatch_on(off):
+def reason_cond(off):
+    """The ONE combined "reason still valid" condition (IOG-30)."""
+    return off["actions"][0]["if"][0]
+
+
+def test_offwindow_needs_a_reason(off):
     conds = off["actions"][0]["if"]
-    assert {"condition": "state", "entity_id": DISPATCH, "state": "on"} in conds
+    assert reason_cond(off)["condition"] == "template"
+    assert "planned_dispatches" in reason_cond(off)["value_template"]
+    assert "iog_power_up_joined" in reason_cond(off)["value_template"]
     assert {"condition": "state", "entity_id": USER_STOP, "state": "off"} in conds
 
 
@@ -133,9 +140,13 @@ def test_owner_stop_is_persisted_and_blocks_runs(off):
     assert sets, "owner Cancel must set the user_stop helper"
 
 
-def test_user_stop_cleared_on_dispatch_off(off):
+def test_user_stop_cleared_when_no_reason_is_left(off):
     last = off["actions"][-1]
-    assert {"condition": "state", "entity_id": DISPATCH, "state": "off"} in last["if"]
+    # only when the dispatch sensor reads "off" AND no reason is valid (IOG-30 review)
+    assert last["if"] == [
+        {"condition": "state", "entity_id": DISPATCH, "state": "off"},
+        {"condition": "not", "conditions": [reason_cond(off)]},
+    ]
     assert last["then"][0]["action"] == "input_boolean.turn_off"
     assert last["then"][0]["target"]["entity_id"] == USER_STOP
     assert {"trigger": "state", "entity_id": DISPATCH, "to": "off"} in off["triggers"]
@@ -196,10 +207,18 @@ def test_mins_rounds_up_to_an_option(off, end_min, want):
 def test_window_check(off, hhmm, outside):
     h, m = map(int, hhmm.split(":"))
     now = NOW.replace(hour=h, minute=m)
-    cond = off["actions"][0]["if"][1]["value_template"]
-    loop = off["actions"][0]["then"][0]["repeat"]["while"][1]["value_template"]
-    assert render(cond, now=now) == str(outside)
-    assert render(loop, now=now) == str(outside)
+    # a smart dispatch is current, so the only thing that varies is the window
+    cond = reason_cond(off)["value_template"]
+    loop = off["actions"][0]["then"][0]["repeat"]["while"][0]["value_template"]
+    planned = [
+        {
+            "source": "smart",
+            "start": (now - datetime.timedelta(minutes=10)).isoformat(),
+            "end": (now + datetime.timedelta(minutes=20)).isoformat(),
+        }
+    ]
+    assert render_smart(cond, planned, now=now) == str(outside)
+    assert render_smart(loop, planned, now=now) == str(outside)
 
 
 # ---- IOG-24: force only for a SMART dispatch ------------------------------------------
@@ -224,6 +243,8 @@ def render_smart(tpl, planned, now=NOW):
         now=lambda: now,
         as_timestamp=ha_as_timestamp,
         state_attr=lambda e, a: planned if a == "planned_dispatches" else None,
+        # the dispatch is on; every override switch and the Power Up switch are off
+        is_state=lambda e, s: e == DISPATCH and s == "on",
     )
     return env.from_string(tpl).render().strip()
 
@@ -231,7 +252,7 @@ def render_smart(tpl, planned, now=NOW):
 def smart_template(off):
     conds = off["actions"][0]["if"]
     found = [c for c in conds if "planned_dispatches" in c.get("value_template", "")]
-    assert len(found) == 1, "start path must hold one source check"
+    assert len(found) == 1, "start path must hold one reason check"
     return found[0]["value_template"]
 
 
@@ -316,8 +337,10 @@ def test_loop_gate_fails_when_current_entry_becomes_boost(off):
     assert render_smart(loop_gate, [entry("boost")]) == "False"
 
 
-def test_smart_gate_is_on_start_path_only(off):
+def test_reason_gate_is_on_start_loop_and_reset_only(off):
     first = off["actions"][0]
     assert any("planned_dispatches" in c.get("value_template", "") for c in first["if"])
-    # stop and ownership logic stay ungated so a running force still ends
-    assert "planned_dispatches" not in json.dumps(off["actions"][1:])
+    # the STOP branch stays ungated so a running force still ends
+    assert "planned_dispatches" not in json.dumps(off["actions"][1])
+    # the user_stop reset uses the same combined test (IOG-30)
+    assert "planned_dispatches" in json.dumps(off["actions"][2])

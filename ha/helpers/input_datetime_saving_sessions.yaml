@@ -1,0 +1,25 @@
+# IOG-30 (ADR 0006): input_datetime helpers (date and time). Created by scripts/ha_inverter_card.py. `x_default` = value set after create, never `initial`.
+iog_hold_until:
+  name: IOG reserve hold until
+  icon: mdi:clock-outline
+  has_date: true
+  has_time: true
+  x_default: "2000-01-01 00:00:00"
+iog_ev_restore_at:
+  name: IOG Zappi restore at
+  icon: mdi:clock-outline
+  has_date: true
+  has_time: true
+  x_default: "2000-01-01 00:00:00"
+iog_power_up_until:
+  name: IOG Power Up session end (stored once)
+  icon: mdi:clock-outline
+  has_date: true
+  has_time: true
+  x_default: "2000-01-01 00:00:00"
+iog_power_up_deadline:
+  name: IOG Power Up switch deadline
+  icon: mdi:timer-sand
+  has_date: true
+  has_time: true
+  x_default: "2000-01-01 00:00:00"
