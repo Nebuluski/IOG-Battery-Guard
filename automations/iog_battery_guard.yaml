@@ -26,6 +26,12 @@
 #
 # NOTE on "Both": this pauses for ANY Zappi charging, including a manual Boost.
 #
+# IOG-30, ADR 0006: during a joined Power Down session a dispatch alone does NOT
+#   pause the battery, so the battery covers the house. The guard always wins
+#   while the Zappi draws power; an unknown Zappi reading keeps the pause.
+#   input_boolean.iog_off_guard / iog_off_all (on = off) hand the guard off: the
+#   running pause is cancelled once, on the toggle.
+#
 # ENTITY IDS (live, from Home Assistant)
 #   Octopus dispatch: the IOG device's binary_sensor. Its id holds the Octopus
 #   device id; replace <octopus_device> with yours (Developer Tools -> States,
@@ -65,6 +71,13 @@
       entity_id: select.givtcp_sd2145g043_temp_pause_discharge
       to: "Normal"
       id: pause_ended
+    # IOG-30: an override switch went on: cancel the running pause once, then hand off
+    - trigger: state
+      entity_id:
+        - input_boolean.iog_off_guard
+        - input_boolean.iog_off_all
+      to: "on"
+      id: guard_off
     - trigger: homeassistant
       event: start
     - trigger: time_pattern
@@ -77,11 +90,45 @@
         zappi_known: "{{ is_number(zappi_raw) }}"
         zappi_w: "{{ zappi_raw | float(0) }}"
         pause_state: "{{ states('select.givtcp_sd2145g043_temp_pause_discharge') }}"
-        need_pause: "{{ dispatch == 'on' or (zappi_known and zappi_w > 200) }}"
-        known_clear: "{{ dispatch == 'off' and zappi_known and zappi_w < 200 }}"
+        guard_disabled: >-
+          {{ is_state('input_boolean.iog_off_all', 'on') or is_state('input_boolean.iog_off_guard', 'on') }}
+        # IOG-30: a joined Power Down session is running now (unknown event = no).
+        pd_active: >-
+          {%- set t = as_timestamp(now()) -%}
+          {%- set ns = namespace(a=false) -%}
+          {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+          {%- set s = as_timestamp(j['start'], none) -%}
+          {%- set e = as_timestamp(j['end'], none) -%}
+          {%- if s is not none and e is not none and s <= t < e -%}{%- set ns.a = true -%}{%- endif -%}
+          {%- endfor -%}
+          {{ ns.a }}
+        # In a session the battery covers the house: a dispatch alone is not a reason
+        # to pause, as long as the Zappi is known and idle.
+        pd_exempt: >-
+          {{ pd_active and zappi_known and zappi_w < 200
+             and not is_state('input_boolean.iog_off_power_down', 'on') }}
+        need_pause: "{{ (zappi_known and zappi_w > 200) or (dispatch == 'on' and not pd_exempt) }}"
+        known_clear: "{{ zappi_known and zappi_w < 200 and (dispatch == 'off' or pd_exempt) }}"
         unknown_after_pause: >-
           {{ trigger is defined and trigger.id == 'pause_ended'
              and not need_pause and not known_clear }}
+    # IOG-30: override switch. The toggle cancels our pause once; then hands off.
+    - if:
+        - condition: template
+          value_template: "{{ trigger is defined and trigger.id == 'guard_off' }}"
+      then:
+        - if:
+            - condition: template
+              value_template: "{{ pause_state not in ['Normal', 'Cancel', 'unknown', 'unavailable'] }}"
+          then:
+            - action: select.select_option
+              target:
+                entity_id: select.givtcp_sd2145g043_temp_pause_discharge
+              data:
+                option: "Cancel"
+        - stop: "guard switched off"
+    - condition: template
+      value_template: "{{ not guard_disabled }}"
     - choose:
         # PAUSE / RE-ARM: a trigger holds (or a sensor dropped out just as a
         # pause ended) and no pause is running now.
@@ -162,6 +209,13 @@
 #   - Battery full or charge target reached: GivTCP stops charging by itself.
 #   - IOG-24, ADR 0003: it starts a force ONLY when the current planned dispatch
 #     has source "smart". A boost/bump/unknown source never starts a force.
+#   - IOG-30, ADR 0006: a second reason: a current Power Up session while
+#     input_boolean.iog_power_up_joined is on, up to the session end stored once in
+#     input_datetime.iog_power_up_until (the force then ends with that session).
+#     It never starts or keeps a force during a joined Power Down session.
+#     iog_off_smart_charge / iog_off_power_up / iog_off_all (on = off) remove a
+#     reason; the STOP branch then cancels only the force this automation owns.
+#     One test, "reason still valid", drives the start, the loop and the user_stop reset.
 # -----------------------------------------------------------------------------
 
 - alias: "IOG Off-window charge - force charge during a daytime IOG dispatch"
@@ -195,48 +249,80 @@
       event: start
     - trigger: time_pattern
       minutes: "/5"
+    # IOG-30: a Power Up session or an override switch changed
+    - trigger: state
+      entity_id: input_boolean.iog_power_up_joined
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_up_events
+    - trigger: state
+      entity_id: event.octopus_energy_<octopus_account>_octoplus_power_down_events
+    - trigger: state
+      entity_id:
+        - input_boolean.iog_off_all
+        - input_boolean.iog_off_smart_charge
+        - input_boolean.iog_off_power_up
+      to: "on"
 
   actions:
-    # RUN: dispatch on, outside the cheap window, owner has not stopped our force.
+    # RUN: a valid reason (SMART dispatch, or a joined Power Up session), outside
+    # the cheap window, no joined Power Down session, owner has not stopped our force.
     - if:
-        - condition: state
-          entity_id: binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching
-          state: "on"
-        - condition: template
-          value_template: >-
-            {%- set m = now().hour * 60 + now().minute -%}{{ not (m >= 1410 or m < 330) }}
-        - condition: state
-          entity_id: input_boolean.iog_offwindow_user_stop
-          state: "off"
-        # IOG-24, ADR 0003: only a SMART dispatch may start a force. The current
-        # dispatch is the planned entry with start <= now < end; none = no force.
-        - &iog_smart_gate
+        # IOG-24, ADR 0003 + IOG-30, ADR 0006: the ONE "reason still valid" test.
+        #  - SMART: dispatch on, the current planned entry (start <= now < end) has
+        #    source "smart", and iog_off_smart_charge / iog_off_all are not on.
+        #  - POWER UP: iog_power_up_joined on, a Power Up event is current, and
+        #    iog_off_power_up / iog_off_all are not on.
+        #  - Never inside 23:30-05:30, never during a joined Power Down session.
+        # The loop and the user_stop reset use this same text (YAML alias).
+        - &iog_reason_valid
           condition: template
           value_template: >-
+            {%- set m = now().hour * 60 + now().minute -%}
             {%- set t = as_timestamp(now()) -%}
-            {%- set ns = namespace(smart=false) -%}
+            {%- set off = is_state('input_boolean.iog_off_all', 'on') -%}
+            {%- set smart = namespace(v=false) -%}
+            {%- if is_state('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'on')
+                   and not off and not is_state('input_boolean.iog_off_smart_charge', 'on') -%}
             {%- for d in state_attr('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'planned_dispatches') or [] -%}
             {%- if as_timestamp(d['start'], none) is not none and as_timestamp(d['end'], none) is not none
                    and as_timestamp(d['start']) <= t < as_timestamp(d['end'])
                    and (d['source'] | string | lower) == 'smart' -%}
-            {%- set ns.smart = true -%}
+            {%- set smart.v = true -%}
             {%- endif -%}
             {%- endfor -%}
-            {{ ns.smart }}
+            {%- endif -%}
+            {%- set pu = namespace(v=false) -%}
+            {%- set pu_until = state_attr('input_datetime.iog_power_up_until', 'timestamp') | float(0) -%}
+            {%- if is_state('input_boolean.iog_power_up_joined', 'on')
+                   and not off and not is_state('input_boolean.iog_off_power_up', 'on')
+                   and pu_until > 1000000000 and t < pu_until -%}
+            {%- for s in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or [] -%}
+            {%- if as_timestamp(s['start'], none) is not none and as_timestamp(s['end'], none) is not none
+                   and as_timestamp(s['start']) <= t < as_timestamp(s['end']) -%}
+            {%- set pu.v = true -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {%- endif -%}
+            {%- set pd = namespace(v=false) -%}
+            {%- for j in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') or [] -%}
+            {%- if as_timestamp(j['start'], none) is not none and as_timestamp(j['end'], none) is not none
+                   and as_timestamp(j['start']) <= t < as_timestamp(j['end']) -%}
+            {%- set pd.v = true -%}
+            {%- endif -%}
+            {%- endfor -%}
+            {{ not (m >= 1410 or m < 330) and not pd.v and (smart.v or pu.v) }}
+        - condition: state
+          entity_id: input_boolean.iog_offwindow_user_stop
+          state: "off"
       then:
         - repeat:
             while:
-              - condition: state
-                entity_id: binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching
-                state: "on"
-              - condition: template
-                value_template: >-
-                  {%- set m = now().hour * 60 + now().minute -%}{{ not (m >= 1410 or m < 330) }}
+              # Same reason test each pass (YAML alias): a boost, the end of the
+              # session or a Power Down session starting stops the re-arm.
+              - *iog_reason_valid
               - condition: state
                 entity_id: input_boolean.iog_offwindow_user_stop
                 state: "off"
-              # Same SMART gate each pass (YAML alias): a boost stops the re-arm.
-              - *iog_smart_gate
             sequence:
               # IOG-26: put the night slot back BEFORE any (re-)arm.
               - &iog_restore_night
@@ -319,8 +405,24 @@
                              and states('time.givtcp_sd2145g043_charge_end_time_slot_1') == night_end }}
                     sequence:
                       - variables:
+                          # IOG-30: end of the current joined Power Up session, or none.
+                          pu_end: >-
+                            {%- set t = as_timestamp(now()) -%}
+                            {%- set ns = namespace(e=none) -%}
+                            {%- set pu_until = state_attr('input_datetime.iog_power_up_until', 'timestamp') | float(0) -%}
+                            {%- if is_state('input_boolean.iog_power_up_joined', 'on') and pu_until > 1000000000 and t < pu_until -%}
+                            {%- for s in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or [] -%}
+                            {%- if as_timestamp(s['start'], none) is not none and as_timestamp(s['end'], none) is not none
+                                   and as_timestamp(s['start']) <= t < as_timestamp(s['end']) -%}
+                            {%- set ns.e = [as_timestamp(s['end']), pu_until] | min -%}
+                            {%- endif -%}
+                            {%- endfor -%}
+                            {%- endif -%}
+                            {{ ns.e }}
                           mins: >-
-                            {%- set e = as_timestamp(state_attr('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'current_end'), none) -%}
+                            {%- set de = as_timestamp(state_attr('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'current_end'), none) -%}
+                            {%- set pe = pu_end | default(none) -%}
+                            {%- set e = pe if (pe is not none and (de is none or not is_state('binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching', 'on'))) else (de if pe is none else [de, pe] | max) -%}
                             {%- set left = ((e - as_timestamp(now())) / 60) | round(0, 'ceil') | int if e is not none else 30 -%}
                             {%- set fit = [2, 5, 10, 15, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180] | select('>=', left) | list -%}
                             {{ (fit | first if fit else 180) | string }}
@@ -388,7 +490,16 @@
                     id: force_cancelled
                   - trigger: time
                     at: "23:30:00"
-                timeout: "00:05:00"
+                  # IOG-30: an override switch went on
+                  - trigger: state
+                    entity_id:
+                      - input_boolean.iog_off_all
+                      - input_boolean.iog_off_smart_charge
+                      - input_boolean.iog_off_power_up
+                    to: "on"
+                # 1 min (was 5): a Power Down session start or a Power Up end at
+                # the minute stops the force within about a minute.
+                timeout: "00:01:00"
                 continue_on_timeout: true
               # The owner pressed Force stop on our force: remember it until dispatch off.
               - if:
@@ -443,11 +554,16 @@
         # This runs only when we owned a force, not on every 5-minute pass.
         - delay: "00:00:45"
         - *iog_restore_night
-    # Dispatch over: the owner stop is forgotten.
+    # The owner stop is forgotten only when the dispatch sensor reads "off" AND no
+    # reason is valid. A planned_dispatches refresh that lacks the entry for a
+    # moment, or an unknown/unavailable sensor, never forgets it.
     - if:
         - condition: state
           entity_id: binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching
           state: "off"
+        - condition: not
+          conditions:
+            - *iog_reason_valid
       then:
         - action: input_boolean.turn_off
           target:
@@ -497,6 +613,11 @@
     - trigger: time
       at: "23:30:00"
       id: snapshot
+
+  # IOG-30: only iog_off_all (on = off) switches this off.
+  conditions:
+    - condition: template
+      value_template: "{{ not is_state('input_boolean.iog_off_all', 'on') }}"
 
   actions:
     - choose:
@@ -632,6 +753,11 @@
   triggers:
     - trigger: time
       at: "05:45:00"
+
+  # IOG-30: only iog_off_all (on = off) switches this off.
+  conditions:
+    - condition: template
+      value_template: "{{ not is_state('input_boolean.iog_off_all', 'on') }}"
 
   actions:
     - variables:

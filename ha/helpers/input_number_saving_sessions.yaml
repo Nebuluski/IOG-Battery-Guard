@@ -1,0 +1,21 @@
+# IOG-30 (ADR 0006): input_number helpers. Created by scripts/ha_inverter_card.py
+# `x_default` is set by a service call right after creation. It is never sent as
+# `initial` (HA resets a helper with `initial` at every restart).
+iog_reserve_soc:
+  name: IOG battery reserve (base %)
+  icon: mdi:battery-lock
+  min: 4
+  max: 95
+  step: 1
+  unit_of_measurement: "%"
+  mode: box
+  x_default: 10
+iog_session_load_kw:
+  name: IOG session house load (kW)
+  icon: mdi:home-lightning-bolt-outline
+  min: 0.2
+  max: 2.6
+  step: 0.1
+  unit_of_measurement: kW
+  mode: box
+  x_default: 1.8

@@ -1,0 +1,11 @@
+# IOG-30 (ADR 0006): input_select helper. Created by scripts/ha_inverter_card.py. `x_default` = value set after create, never `initial`.
+# Holds the Zappi mode saved before a Power Down stop. "none" = nothing saved.
+iog_zappi_saved_mode:
+  name: IOG Zappi saved mode
+  icon: mdi:ev-station
+  options:
+    - none
+    - Fast
+    - Eco
+    - Eco+
+  x_default: none

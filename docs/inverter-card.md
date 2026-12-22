@@ -3,7 +3,7 @@
 Decision: [ADR 0001](decisions/0001-ha-dashboard-and-inverter-controls.md).
 
 ## What the controls do
-- **Mode and reserve** — set the inverter mode and battery reserve. Acts on tap.
+- **Mode and reserve** — set the inverter mode and the BASE reserve (`input_number.iog_reserve_soc`; the reserve manager writes the inverter, ADR 0006). Acts on tap.
 - **Charge / discharge slots** — set the slot times.
 - **Force charge / Force export** — ask first, then run for the minutes in
   `input_select.iog_force_duration` (default 30). GivTCP stops it and restores
@@ -22,7 +22,7 @@ Decision: [ADR 0001](decisions/0001-ha-dashboard-and-inverter-controls.md).
 ## Rebuild
 1. Copy `.env.example` to `.env`. Set `HA_TOKEN` (long-lived token).
 2. `pip install websocket-client pyyaml`
-3. `py -3 scripts/ha_inverter_card.py` (add `--no-save` to skip the dashboard save).
+3. `py -3 scripts/ha_inverter_card.py --octopus-account a_xxxxxxxx` (add `--no-save` to skip the dashboard save).
 
 The script is safe to run twice. It exits non-zero on failure. It never prints the token.
 

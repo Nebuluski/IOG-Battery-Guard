@@ -28,8 +28,9 @@ cards:
           - Timed Demand
           - Timed Export
   - type: tile
-    entity: number.givtcp_sd2145g043_battery_power_reserve
-    name: Battery reserve (%)
+    # IOG-30: the reserve manager owns the inverter reserve, so set the BASE here.
+    entity: input_number.iog_reserve_soc
+    name: Battery reserve, base (%)
     icon: mdi:battery-lock
     features_position: bottom
     vertical: false
@@ -112,6 +113,42 @@ cards:
         name: Slot 2 end
       - type: section
         label: Discharge stops at the battery reserve (%) above
+  # IOG-30: Saving Sessions. <octopus_account> is replaced by ha_inverter_card.py.
+  - type: markdown
+    content: >-
+      {% set ev = 'event.octopus_energy_<octopus_account>_octoplus_power_down_events' %}
+      {% set ns = namespace(s=none) %}
+      {% for j in state_attr(ev, 'joined_events') or [] %}
+      {% set st = as_timestamp(j['start'], none) %}
+      {% if st is not none and as_timestamp(j['end'], none) is not none and as_timestamp(j['end']) > as_timestamp(now()) and (ns.s is none or st < ns.s) %}{% set ns.s = st %}{% endif %}
+      {% endfor %}
+      **Saving Sessions** - next joined Power Down: {{ (ns.s | timestamp_custom('%a %H:%M')) if ns.s is not none else 'none' }}
+      <br>Octopoints: {{ states('sensor.octopus_energy_<octopus_account>_octoplus_points') }}
+      <br>Reserve now: {{ states('number.givtcp_sd2145g043_battery_power_reserve') }}%
+      {% if is_state('input_boolean.iog_zappi_stopped', 'on') %}<br>**Zappi stopped for a session**{% endif %}
+  - type: entities
+    title: Saving Sessions switches (on = feature OFF)
+    show_header_toggle: false
+    state_color: true
+    entities:
+      - entity: input_boolean.iog_power_up_joined
+        name: Power Up joined (I opted in)
+      - entity: input_boolean.iog_off_all
+        name: Off - everything
+      - entity: input_boolean.iog_off_guard
+        name: Off - battery guard
+      - entity: input_boolean.iog_off_smart_charge
+        name: Off - smart-slot charge
+      - entity: input_boolean.iog_off_power_down
+        name: Off - Power Down
+      - entity: input_boolean.iog_off_auto_join
+        name: Off - auto join
+      - entity: input_boolean.iog_off_ev_block
+        name: Off - stop Zappi
+      - entity: input_boolean.iog_off_power_up
+        name: Off - Power Up charge
+      - entity: input_number.iog_session_load_kw
+        name: House load in a session (kW)
   - type: entities
     title: Pause and rates
     show_header_toggle: false

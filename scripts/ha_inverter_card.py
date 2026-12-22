@@ -1,9 +1,11 @@
-"""IOG-21: push the iog_ helper + scripts to HA and put the inverter control card on Home.
+"""IOG-21/IOG-30: push the iog_ helpers + scripts to HA and put the inverter control card on Home.
 
-Usage: py -3 scripts/ha_inverter_card.py [--no-save] [--help]
+Usage: py -3 scripts/ha_inverter_card.py --octopus-account a_xxxxxxxx [--no-save] [--help]
 Reads HA_BASE_URL and HA_TOKEN from <repo root>/.env. Reads YAML from ha/.
-Never prints the token. Safe to run twice: the helper is created only if missing,
-scripts are overwritten, and the card is replaced, not stacked.
+Never prints the token. Safe to run twice: each helper is created only if missing
+(defaults set on creation), scripts are overwritten, and the card is replaced, not stacked.
+IOG-30: it also enables the Power Up event and calendar entities, but only when the
+entity registry says they are disabled by the integration.
 Needs: pip install websocket-client pyyaml
 """
 
@@ -11,6 +13,7 @@ import argparse
 import datetime
 import json
 import pathlib
+import re
 import sys
 import time
 import urllib.request
@@ -24,6 +27,31 @@ BACKUPS = ROOT / "ha" / "backups"
 MARK = "Inverter controls"
 BOOL_HELPERS = ("iog_offwindow_owned", "iog_offwindow_user_stop")
 NUM_HELPERS = ("iog_night_start_soc",)  # IOG-26: SOC at 23:30, read by the morning check
+# IOG-30: Saving Sessions helpers. One YAML file per domain: ha/helpers/<domain>_saving_sessions.yaml
+SS_HELPERS = {
+    "input_boolean": (
+        "iog_off_all",
+        "iog_off_guard",
+        "iog_off_smart_charge",
+        "iog_off_power_down",
+        "iog_off_auto_join",
+        "iog_off_ev_block",
+        "iog_off_power_up",
+        "iog_zappi_stopped",
+        "iog_power_up_joined",
+    ),
+    "input_number": ("iog_reserve_soc", "iog_session_load_kw"),
+    "input_text": ("iog_power_down_last_code", "iog_power_up_last_code", "iog_ev_block_skip"),
+    "input_datetime": (
+        "iog_hold_until",
+        "iog_ev_restore_at",
+        "iog_power_up_until",
+        "iog_power_up_deadline",
+    ),
+    "input_select": ("iog_zappi_saved_mode",),
+}
+ACCOUNT_PLACEHOLDER = "<octopus_account>"
+ACCOUNT_RE = re.compile(r"^a_[0-9a-z]{8}$")
 SCRIPT_IDS = ("iog_force_charge", "iog_force_export", "iog_force_stop")
 P = "givtcp_sd2145g043"
 FC, FE = f"select.{P}_force_charge", f"select.{P}_force_export"
@@ -42,8 +70,131 @@ def read_env(path):
     return out
 
 
-def load_yaml(rel):
-    return yaml.safe_load((HA_DIR / rel).read_text(encoding="utf-8"))
+def load_yaml(rel, account=None):
+    """Load a YAML file under ha/. With an account, <octopus_account> is replaced first."""
+    text = (HA_DIR / rel).read_text(encoding="utf-8")
+    if account:
+        text = text.replace(ACCOUNT_PLACEHOLDER, account)
+    return yaml.safe_load(text)
+
+
+def power_up_entities(account):
+    """The Power Up entities that ship disabled in the entity registry."""
+    return (
+        f"event.octopus_energy_{account}_octoplus_power_up_events",
+        f"calendar.octopus_energy_{account}_octoplus_power_up",
+    )
+
+
+DEFAULT_KEY = "x_default"
+# How each helper type gets its default after creation (never `initial`: HA resets a
+# helper with `initial` at every restart).
+SET_DEFAULT = {
+    "input_boolean": ("turn_off", lambda hid, v: {}),
+    "input_number": ("set_value", lambda hid, v: {"value": v}),
+    "input_text": ("set_value", lambda hid, v: {"value": v}),
+    "input_select": ("select_option", lambda hid, v: {"option": v}),
+    "input_datetime": ("set_datetime", lambda hid, v: {"datetime": v}),
+}
+
+
+def slug(name):
+    """The id HA builds from a helper name: lower case, runs of other characters become _."""
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+
+def missing_entities(ha):
+    """Every Saving Sessions helper entity id that get_states does not list."""
+    r = ha.call({"type": "get_states"})
+    have = {s["entity_id"] for s in (r.get("result") or [])} if r.get("success") else set()
+    return [f"{d}.{i}" for d, ids in SS_HELPERS.items() for i in ids if f"{d}.{i}" not in have]
+
+
+def create_ss_helpers(ha):
+    """Create each missing Saving Sessions helper, then set its default by a service call.
+
+    HA builds the entity id from the NAME sent to <domain>/create, never from the YAML key.
+    So create with name = id with spaces (the slug equals the id), then <domain>/update with
+    the friendly name (update does not change the entity id). An existing helper is matched
+    on id only and never touched. If the create worked but the default could not be set,
+    print the helper and value to fix, and return False. After all creates, every helper
+    entity must exist in get_states, else return False and name each one.
+    """
+    ok = True
+    for domain, ids in SS_HELPERS.items():
+        conf = load_yaml(f"helpers/{domain}_saving_sessions.yaml")
+        existing = ha.call({"type": f"{domain}/list"}).get("result") or []
+        for hid in ids:
+            h = {k: v for k, v in conf[hid].items() if k != DEFAULT_KEY}
+            if any(e.get("id") == hid for e in existing):
+                print(f"helper {domain}.{hid}: exists (left as is)")
+                continue
+            plain = hid.replace("_", " ")
+            if slug(plain) != hid:
+                print(f"helper {domain}.{hid}: FAILED name {plain!r} does not slug to the id")
+                ok = False
+                continue
+            r = ha.call({"type": f"{domain}/create", **{**h, "name": plain}})
+            made = r.get("result") or {}
+            if not r.get("success") or not made.get("id"):
+                print(f"helper {domain}.{hid}: FAILED {r.get('error')}")
+                ok = False
+                continue
+            r = ha.call({"type": f"{domain}/update", f"{domain}_id": made["id"], **h})
+            if not r.get("success"):
+                print(
+                    f"helper {domain}.{hid}: created but the friendly name FAILED "
+                    f"({r.get('error')}); the entity id is right"
+                )
+                ok = False
+            default = conf[hid].get(DEFAULT_KEY)
+            service, data = SET_DEFAULT[domain]
+            r = ha.call(
+                {
+                    "type": "call_service",
+                    "domain": domain,
+                    "service": service,
+                    "service_data": {"entity_id": f"{domain}.{hid}", **data(hid, default)},
+                }
+            )
+            if r.get("success"):
+                print(f"helper {domain}.{hid}: created, default set")
+            else:
+                print(
+                    f"helper {domain}.{hid}: created but the DEFAULT FAILED ({r.get('error')}). "
+                    f"FIX: set {domain}.{hid} to {default!r} by hand "
+                    f"(Developer Tools > Actions: {domain}.{service})."
+                )
+                ok = False
+    gone = missing_entities(ha)
+    for _ in range(2):
+        if not gone:
+            break
+        time.sleep(2)
+        gone = missing_entities(ha)
+    for eid in gone:
+        print(f"helper {eid}: MISSING after create (the entity id is wrong or HA did not make it)")
+    return ok and not gone
+
+
+def enable_power_up_entities(ha, account):
+    """Enable a Power Up entity only if it is disabled by the integration. Returns True if ok."""
+    ok = True
+    for eid in power_up_entities(account):
+        r = ha.call({"type": "config/entity_registry/get", "entity_id": eid})
+        ent = r.get("result") or {} if r.get("success") else {}
+        if not ent:
+            print(f"entity {eid}: not in the registry (left as is)")
+        elif ent.get("disabled_by") != "integration":
+            print(f"entity {eid}: not disabled by the integration (left as is)")
+        else:
+            r = ha.call(
+                {"type": "config/entity_registry/update", "entity_id": eid, "disabled_by": None}
+            )
+            good = bool(r.get("success"))
+            print(f"entity {eid}: " + ("enabled" if good else f"FAILED {r.get('error')}"))
+            ok = ok and good
+    return ok
 
 
 def insert_card(conf, card):
@@ -130,11 +281,21 @@ def parse_args(argv):
         description="Push the iog_ helper + scripts to HA and put the inverter card on Home.",
     )
     ap.add_argument("--no-save", action="store_true", help="skip the dashboard backup and save")
+    ap.add_argument(
+        "--octopus-account",
+        required=True,
+        help="Octopus account part of the Octopus entity ids, lower case, form a_xxxxxxxx",
+    )
     return ap.parse_args(argv)
 
 
 def main(argv):
-    no_save = parse_args(argv).no_save
+    args = parse_args(argv)
+    no_save = args.no_save
+    account = args.octopus_account.strip()
+    if not ACCOUNT_RE.match(account):
+        print("error: --octopus-account must look like a_xxxxxxxx (lower case)", file=sys.stderr)
+        return 2
     cfg = read_env(ENV)
     base, token = cfg.get("HA_BASE_URL", "").rstrip("/"), cfg.get("HA_TOKEN", "")
     if not base or not token:
@@ -185,6 +346,10 @@ def main(argv):
         )
         ok = ok and bool(r.get("success"))
 
+    # 1d. IOG-30: Saving Sessions helpers and the disabled Power Up entities
+    ok = create_ss_helpers(ha) and ok
+    ok = enable_power_up_entities(ha, account) and ok
+
     # 2. scripts (overwritten)
     for sid in SCRIPT_IDS:
         body = load_yaml(f"scripts/{sid}.yaml")[sid]
@@ -228,7 +393,7 @@ def main(argv):
     ok = ok and before == after
 
     # 4. card (backup first)
-    card = load_yaml("dashboard/inverter-controls.yaml")
+    card = load_yaml("dashboard/inverter-controls.yaml", account)
     d0 = ha.lovelace(None)
     if not d0 or "views" not in d0:
         print("error: dashboard config empty or not storage mode", file=sys.stderr)

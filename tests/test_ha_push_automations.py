@@ -13,18 +13,27 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 DEV = "abc123"
+ACC = "a_0a1b2c3d"
+
+
+IDS = [
+    "iog_battery_guard",
+    "iog_offwindow_charge",
+    "iog_night_charge_watchdog",
+    "iog_night_charge_morning_check",
+    "iog_power_down_join",
+    "iog_reserve_manager",
+    "iog_power_down_ev_block",
+    "iog_power_up_notify",
+]
 
 
 def test_render_substitutes_device_everywhere():
-    autos = mod.render(mod.SRC.read_text(encoding="utf-8"), DEV)
-    assert [a["id"] for a in autos] == [
-        "iog_battery_guard",
-        "iog_offwindow_charge",
-        "iog_night_charge_watchdog",
-        "iog_night_charge_morning_check",
-    ]
+    autos = mod.render_all(DEV, ACC)
+    assert [a["id"] for a in autos] == IDS
     text = str(autos)
-    assert "<octopus_device>" not in text
+    assert "<octopus_device>" not in text and "<octopus_account>" not in text
+    assert f"event.octopus_energy_{ACC}_octoplus_power_down_events" in text
     assert f"binary_sensor.octopus_energy_{DEV}_intelligent_dispatching" in text
 
 
@@ -35,7 +44,7 @@ def test_render_empty_file_raises():
 
 def test_unknown_flag_exits_2():
     with pytest.raises(SystemExit) as e:
-        mod.main(["--octopus-device", DEV, "--bogus"])
+        mod.main(["--octopus-device", DEV, "--octopus-account", ACC, "--bogus"])
     assert e.value.code == 2
 
 
@@ -46,19 +55,19 @@ def test_missing_device_exits_2():
 
 
 def test_malformed_device_exits_2():
-    assert mod.main(["--octopus-device", "<x y>"]) == 2
+    assert mod.main(["--octopus-device", "<x y>", "--octopus-account", ACC]) == 2
 
 
 def test_dry_run_prints_ids_and_makes_no_call(monkeypatch, capsys):
     monkeypatch.setattr(mod, "post", lambda *a: pytest.fail("network used"))
-    assert mod.main(["--octopus-device", DEV, "--dry-run"]) == 0
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC, "--dry-run"]) == 0
     out = capsys.readouterr().out
     assert "iog_offwindow_charge" in out and "iog_battery_guard" in out
 
 
 def test_no_token_exits_nonzero(monkeypatch, tmp_path):
     monkeypatch.setattr(mod, "ENV", tmp_path / "none.env")
-    assert mod.main(["--octopus-device", DEV]) == 2
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 2
 
 
 def _env(monkeypatch, tmp_path):
@@ -71,12 +80,9 @@ def test_push_posts_each_then_reloads_and_hides_token(monkeypatch, tmp_path, cap
     _env(monkeypatch, tmp_path)
     calls = []
     monkeypatch.setattr(mod, "post", lambda b, t, p, body: calls.append((b, p, body)) or 200)
-    assert mod.main(["--octopus-device", DEV]) == 0
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 0
     assert [c[1] for c in calls] == [
-        "/api/config/automation/config/iog_battery_guard",
-        "/api/config/automation/config/iog_offwindow_charge",
-        "/api/config/automation/config/iog_night_charge_watchdog",
-        "/api/config/automation/config/iog_night_charge_morning_check",
+        *(f"/api/config/automation/config/{i}" for i in IDS),
         "/api/services/automation/reload",
     ]
     assert calls[0][0] == "http://ha:8123"
@@ -86,4 +92,33 @@ def test_push_posts_each_then_reloads_and_hides_token(monkeypatch, tmp_path, cap
 def test_push_http_error_exits_1(monkeypatch, tmp_path):
     _env(monkeypatch, tmp_path)
     monkeypatch.setattr(mod, "post", lambda b, t, p, body: 400 if "offwindow" in p else 200)
-    assert mod.main(["--octopus-device", DEV]) == 1
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 1
+
+
+def test_missing_account_exits_2():
+    with pytest.raises(SystemExit) as e:
+        mod.main(["--octopus-device", DEV])
+    assert e.value.code == 2
+
+
+@pytest.mark.parametrize("bad", ["<octopus_account>", "A_0A1B2C3D", "a_123", "x_0a1b2c3d", ""])
+def test_malformed_account_exits_2(bad):
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", bad]) == 2
+
+
+def test_duplicate_id_across_files_is_an_error(tmp_path):
+    one = tmp_path / "one.yaml"
+    two = tmp_path / "two.yaml"
+    one.write_text("- id: same\n  alias: a\n")
+    two.write_text("- id: same\n  alias: b\n")
+    with pytest.raises(ValueError, match="duplicate"):
+        mod.render_all(DEV, ACC, paths=(one, two))
+
+
+def test_duplicate_id_exits_2_before_any_call(monkeypatch, tmp_path, capsys):
+    one = tmp_path / "one.yaml"
+    one.write_text("- id: same\n  alias: a\n- id: same\n  alias: b\n")
+    monkeypatch.setattr(mod, "SRCS", (one,))
+    monkeypatch.setattr(mod, "post", lambda *a: pytest.fail("network used"))
+    monkeypatch.setattr(mod, "ENV", tmp_path / "none.env")
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 2
