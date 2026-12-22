@@ -11,7 +11,9 @@
 #                             (retried until read back), then NOTHING is written.
 #   iog_power_down_ev_block   during a joined Power Down session it sets the
 #                             Zappi to Stopped, then puts the saved mode back.
-#   iog_power_up_notify       tells the owner about a Power Up session and keeps
+#   iog_power_up_notify       tells the owner about Power Up sessions (ONE phone message
+#                             per session DATE, memory = the latest date announced; token
+#                             slots only when the token balance covers them) and keeps
 #                             input_boolean.iog_power_up_joined to ONE session: it
 #                             stores that session's end once (iog_power_up_until) and
 #                             switches off after it. A 24 h deadline
@@ -36,8 +38,10 @@
   id: iog_power_down_join
   description: >-
     Join every offered Octopus Power Down session that starts in the future.
-    Keeps retrying quietly until the session starts. One phone message per code
-    for joined and one for failed.
+    Keeps retrying quietly until the session starts. Phone messages use the
+    numeric session id, which only rises: the memory holds the highest id told
+    for "joined" and for "failed" ("joined:<id>,failed:<id>"), so a message can
+    never repeat. A non-numeric id is joined but never announced.
   mode: single
   max_exceeded: silent
 
@@ -69,10 +73,11 @@
           {%- set s = as_timestamp(a['start'], none) -%}
           {%- set code = (a['code'] or '') | string | trim -%}
           {%- if s is not none and s > t and code != '' and (a['id'] | string) not in jids.v -%}
-          {%- set ns.out = ns.out + [{'code': code, 'id': a['id'] | string, 'start': s, 'points': a['octopoints_per_kwh'] or 0}] -%}
+          {%- set ids = a['id'] | string -%}
+          {%- set ns.out = ns.out + [{'code': code, 'id': ids, 'idn': (ids | int(0)) if ids.isdigit() else 0, 'start': s, 'points': a['octopoints_per_kwh'] or 0}] -%}
           {%- endif -%}
           {%- endfor -%}
-          {{ ns.out }}
+          {{ ns.out | sort(attribute='idn') }}
     - repeat:
         for_each: "{{ todo }}"
         sequence:
@@ -98,74 +103,99 @@
           - variables:
               joined_ok: *iog_joined_tpl
               last: "{{ states('input_text.iog_power_down_last_code') }}"
+              # Numeric ids only rise. A non-numeric id counts as 0: it is never announced.
+              # (HA turns a numeric string into an int, so test the text form each time.)
+              sid_n: "{{ (sid | string | int(0)) if (sid | string).isdigit() else 0 }}"
+              # Memory "joined:<highest id told>,failed:<highest id told>": [joined, failed].
+              # An old-format, empty or unknown value counts as 0.
+              mem: >-
+                {%- set ns = namespace(j=0, f=0) -%}
+                {%- for u in (last | string).split(',') -%}
+                {%- set u = u | trim -%}
+                {%- if u.startswith('joined:') and u[7:].isdigit() and (u[7:] | int) > ns.j -%}{%- set ns.j = u[7:] | int -%}{%- endif -%}
+                {%- if u.startswith('failed:') and u[7:].isdigit() and (u[7:] | int) > ns.f -%}{%- set ns.f = u[7:] | int -%}{%- endif -%}
+                {%- endfor -%}
+                {{ [ns.j, ns.f] }}
+              mem_j: "{{ mem[0] }}"
+              mem_f: "{{ mem[1] }}"
           - choose:
               - conditions:
                   - condition: template
-                    value_template: "{{ joined_ok and ('joined:' ~ code) not in (last | string).split(',') }}"
+                    value_template: "{{ joined_ok and sid_n > mem_j }}"
                 sequence:
-                  # Memory of the last few codes: a comma list inside the 100 character limit.
+                  # Write the memory FIRST, read it back, and send nothing if it did not store
+                  # (a missing or broken helper gives silence, never a loop).
                   - variables:
-                      tok: "joined:{{ code }}"
-                      new_mem: &iog_mem_tpl >-
-                        {%- set ns = namespace(l=((last | string).split(',') if (last | string) != '' else []) + [tok]) -%}
-                        {%- for i in range(12) -%}
-                        {%- if (ns.l | join(',') | length) > 100 and ns.l | length > 1 -%}{%- set ns.l = ns.l[1:] -%}{%- endif -%}
-                        {%- endfor -%}
-                        {{ ns.l | join(',') }}
+                      new_mem: "joined:{{ sid_n }},failed:{{ mem_f }}"
                   - action: input_text.set_value
+                    continue_on_error: true
                     target:
                       entity_id: input_text.iog_power_down_last_code
                     data:
                       value: "{{ new_mem }}"
-                  - variables:
-                      notify_id: "iog_power_down_{{ code }}"
-                      notify_title: "Power Down session joined"
-                      notify_message: "Joined the Power Down session at {{ when }} ({{ points }} points per kWh). Use as little grid power as you can."
-                  - &iog_ss_notify
-                    sequence:
-                      - action: persistent_notification.create
-                        data:
-                          notification_id: "{{ notify_id }}"
-                          title: "{{ notify_title }}"
-                          message: "{{ notify_message }}"
-                      - action: notify.mobile_app_tonys_iphone_16e
-                        continue_on_error: true
-                        data:
-                          title: "{{ notify_title }}"
-                          message: "{{ notify_message }}"
-                          data:
-                            tag: "{{ notify_id }}"
-                      - action: notify.mobile_app_tonys_iphone_se
-                        continue_on_error: true
-                        data:
-                          title: "{{ notify_title }}"
-                          message: "{{ notify_message }}"
-                          data:
-                            tag: "{{ notify_id }}"
-                      - action: notify.mobile_app_tonys_ipad_pro_2
-                        continue_on_error: true
-                        data:
-                          title: "{{ notify_title }}"
-                          message: "{{ notify_message }}"
-                          data:
-                            tag: "{{ notify_id }}"
+                  - wait_template: "{{ states('input_text.iog_power_down_last_code') == new_mem }}"
+                    timeout: "00:00:05"
+                    continue_on_timeout: true
+                  - if:
+                      - condition: template
+                        value_template: "{{ states('input_text.iog_power_down_last_code') == new_mem }}"
+                    then:
+                      - variables:
+                          notify_id: "iog_power_down_{{ sid_n }}"
+                          notify_title: "Power Down session joined"
+                          notify_message: "Joined the Power Down session at {{ when }} ({{ points }} points per kWh). Use as little grid power as you can."
+                      - &iog_ss_notify
+                        sequence:
+                          - action: persistent_notification.create
+                            data:
+                              notification_id: "{{ notify_id }}"
+                              title: "{{ notify_title }}"
+                              message: "{{ notify_message }}"
+                          - action: notify.mobile_app_tonys_iphone_16e
+                            continue_on_error: true
+                            data:
+                              title: "{{ notify_title }}"
+                              message: "{{ notify_message }}"
+                              data:
+                                tag: "{{ notify_id }}"
+                          - action: notify.mobile_app_tonys_iphone_se
+                            continue_on_error: true
+                            data:
+                              title: "{{ notify_title }}"
+                              message: "{{ notify_message }}"
+                              data:
+                                tag: "{{ notify_id }}"
+                          - action: notify.mobile_app_tonys_ipad_pro_2
+                            continue_on_error: true
+                            data:
+                              title: "{{ notify_title }}"
+                              message: "{{ notify_message }}"
+                              data:
+                                tag: "{{ notify_id }}"
               - conditions:
                   - condition: template
-                    value_template: "{{ not joined_ok and ('failed:' ~ code) not in (last | string).split(',') }}"
+                    value_template: "{{ not joined_ok and sid_n > mem_f }}"
                 sequence:
                   - variables:
-                      tok: "failed:{{ code }}"
-                      new_mem: *iog_mem_tpl
+                      new_mem: "joined:{{ mem_j }},failed:{{ sid_n }}"
                   - action: input_text.set_value
+                    continue_on_error: true
                     target:
                       entity_id: input_text.iog_power_down_last_code
                     data:
                       value: "{{ new_mem }}"
-                  - variables:
-                      notify_id: "iog_power_down_{{ code }}"
-                      notify_title: "Power Down join FAILED"
-                      notify_message: "Could not join the Power Down session at {{ when }}. It keeps trying until the session starts. Join it in the Octopus app if you want the points."
-                  - *iog_ss_notify
+                  - wait_template: "{{ states('input_text.iog_power_down_last_code') == new_mem }}"
+                    timeout: "00:00:05"
+                    continue_on_timeout: true
+                  - if:
+                      - condition: template
+                        value_template: "{{ states('input_text.iog_power_down_last_code') == new_mem }}"
+                    then:
+                      - variables:
+                          notify_id: "iog_power_down_{{ sid_n }}"
+                          notify_title: "Power Down join FAILED"
+                          notify_message: "Could not join the Power Down session at {{ when }}. It keeps trying until the session starts. Join it in the Octopus app if you want the points."
+                      - *iog_ss_notify
 
 - alias: "IOG Reserve manager - hold battery charge before a joined session"
   id: iog_reserve_manager
@@ -333,10 +363,14 @@
       event: start
     - trigger: time_pattern
       minutes: "/5"
+      id: tick
 
   actions:
     - variables:
         now_ts: "{{ as_timestamp(now()) }}"
+        # Repeating "still STOPPED" phone alerts: only on the 5 min tick at minute 00 or 30,
+        # so at most one per 30 min whatever else triggers the run.
+        alert_due: "{{ trigger is defined and trigger.id == 'tick' and now().minute % 30 == 0 }}"
         ev_known: >-
           {{ states('event.octopus_energy_<octopus_account>_octoplus_power_down_events') not in ['unknown', 'unavailable']
              and state_attr('event.octopus_energy_<octopus_account>_octoplus_power_down_events', 'joined_events') is iterable
@@ -378,7 +412,8 @@
         restore_at_ts: "{{ state_attr('input_datetime.iog_ev_restore_at', 'timestamp') | float(0) }}"
         overdue: "{{ now_ts - restore_at_ts > 600 }}"
         night: "{{ now().hour * 60 + now().minute >= 1410 or now().hour * 60 + now().minute < 330 }}"
-        alert_key: "alert:{{ (now_ts - 19800) | timestamp_custom('%Y-%m-%d') }}:{{ 'd' if dispatch == 'on' else 'n' }}"
+        # One orphan alert per date (night date: 05:30 rolls it). A flapping dispatch cannot repeat it.
+        alert_key: "alert:{{ (now_ts - 19800) | timestamp_custom('%Y-%m-%d') }}"
         # A missing helper must not stop the run: guard the state object.
         flag_age: >-
           {%- set o = states.input_boolean.iog_zappi_stopped -%}
@@ -456,9 +491,10 @@
             - variables:
                 target_mode: "{{ saved if saved in ['Fast', 'Eco', 'Eco+'] else 'Fast' }}"
             # Overdue alert FIRST (before the restore call: the run may abort at the call).
+            # Phone message at most once per 30 min (alert_due).
             - if:
                 - condition: template
-                  value_template: "{{ overdue and mode == 'Stopped' }}"
+                  value_template: "{{ overdue and mode == 'Stopped' and alert_due }}"
               then:
                 - action: persistent_notification.create
                   data:
@@ -537,10 +573,11 @@
                     notification_id: iog_zappi_restore
                     title: "Zappi still STOPPED"
                     message: "The Zappi mode did not come back from Stopped. The car will not charge. Set the mode by hand."
-                # A switch was turned on: say so on the phone at once (overdue is alerted above).
+                # A switch was turned on: say so on the phone (overdue is alerted above).
+                # At most once per 30 min (alert_due).
                 - if:
                     - condition: template
-                      value_template: "{{ not allowed }}"
+                      value_template: "{{ not allowed and alert_due }}"
                   then:
                     - variables:
                         notify_id: iog_zappi_restore
@@ -632,8 +669,10 @@
 - alias: "IOG Power Up - notify and track opt-in"
   id: iog_power_up_notify
   description: >-
-    Tell the owner once per code about a Power Up session (opt in through the
-    Octopus email, then turn on input_boolean.iog_power_up_joined). The switch
+    Tell the owner ONCE PER DATE about Power Up sessions (opt in through the
+    Octopus email, then turn on input_boolean.iog_power_up_joined). Memory:
+    input_text.iog_power_up_last_code = the latest local date announced (YYYY-MM-DD);
+    only a strictly later date is announced. The switch
     covers ONE session: its end is stored once in iog_power_up_until, and the
     switch goes off after it. A 24 h deadline covers "on with no session known".
   mode: single
@@ -660,19 +699,42 @@
         now_ts: "{{ as_timestamp(now()) }}"
         joined: "{{ is_state('input_boolean.iog_power_up_joined', 'on') }}"
         last: "{{ states('input_text.iog_power_up_last_code') }}"
-        # Earliest future session whose code was not announced yet: a dict, or none.
-        new: >-
+        # The latest date announced. Anything that is not YYYY-MM-DD (the old "c:" list, empty,
+        # unknown) counts as none.
+        last_date: >-
+          {%- set l = last | string -%}
+          {{ l if (l | length == 10 and l[4] == '-' and l[7] == '-' and (l[0:4] ~ l[5:7] ~ l[8:10]).isdigit()) else '' }}
+        # Token balance (the weekend happy hours sensor, NOT the points balance). Not a number =
+        # unknown = no token slot counts.
+        tokens_raw: "{{ states('sensor.octopus_energy_<octopus_account>_octoplus_weekend_happy_hours') }}"
+        tokens_known: "{{ is_number(tokens_raw) }}"
+        # The EARLIEST date after last_date with a usable session: a dict, or none.
+        #   ev: sessions in events[] (future, no token needed): the owner opts in by email.
+        #   tk: slots in available_events[] the owner BUYS with tokens: not FULL, token_cost a
+        #       number, balance a known number >= token_cost. No automatic charging for these.
+        pick: >-
           {%- set t = as_timestamp(now()) -%}
-          {%- set seen = (last | string).split(',') -%}
-          {%- set ns = namespace(best=none) -%}
-          {%- for s in (state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or []) + (state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'available_events') or []) -%}
+          {%- set ns = namespace(c=[], day='') -%}
+          {%- for s in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'events') or [] -%}
           {%- set st = as_timestamp(s['start'], none) -%}
-          {%- set code = (s['code'] or '') | string | trim -%}
-          {%- if st is not none and st > t and code != '' and ('c:' ~ code) not in seen and (ns.best is none or st < ns.best['start']) -%}
-          {%- set ns.best = {'code': code, 'start': st} -%}
+          {%- if st is not none and st > t -%}
+          {%- set ns.c = ns.c + [{'k': 'ev', 'd': st | timestamp_custom('%Y-%m-%d'), 'st': st, 'en': as_timestamp(s['end'], st), 'cost': 0}] -%}
           {%- endif -%}
           {%- endfor -%}
-          {{ ns.best }}
+          {%- for s in state_attr('event.octopus_energy_<octopus_account>_octoplus_power_up_events', 'available_events') or [] -%}
+          {%- set st = as_timestamp(s['start'], none) -%}
+          {%- set cost = s['token_cost'] -%}
+          {%- if st is not none and st > t and (s['availability'] | string | upper) != 'FULL' and tokens_known and is_number(cost) and (tokens_raw | float(0)) >= (cost | float(0)) -%}
+          {%- set ns.c = ns.c + [{'k': 'tk', 'd': st | timestamp_custom('%Y-%m-%d'), 'st': st, 'en': as_timestamp(s['end'], st), 'cost': cost | float(0)}] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {%- for x in ns.c -%}
+          {%- if x['d'] > last_date and (ns.day == '' or x['d'] < ns.day) -%}{%- set ns.day = x['d'] -%}{%- endif -%}
+          {%- endfor -%}
+          {%- if ns.day == '' -%}{{ none }}
+          {%- else -%}
+          {{ {'day': ns.day, 'ev': ns.c | selectattr('d', 'eq', ns.day) | selectattr('k', 'eq', 'ev') | sort(attribute='st') | list, 'tk': ns.c | selectattr('d', 'eq', ns.day) | selectattr('k', 'eq', 'tk') | sort(attribute='st') | list} }}
+          {%- endif -%}
         until_ts: "{{ state_attr('input_datetime.iog_power_up_until', 'timestamp') | float(0) }}"
         dl_ts: "{{ state_attr('input_datetime.iog_power_up_deadline', 'timestamp') | float(0) }}"
         # The stored end / deadline are "real" after 2001; the 2000-01-01 default means none.
@@ -690,29 +752,47 @@
           {%- endif -%}
           {%- endfor -%}
           {{ ns.e }}
-    # NEW SESSION: one message per code (a memory of the last few codes).
+    # NEW DATE: at most ONE phone message per session date, for the whole day.
     - if:
         - condition: template
           value_template: >-
-            {{ new is mapping and not is_state('input_boolean.iog_off_all', 'on')
+            {{ pick is mapping and not is_state('input_boolean.iog_off_all', 'on')
                and not is_state('input_boolean.iog_off_power_up', 'on') }}
       then:
-        - variables:
-            tok: "c:{{ new.code }}"
-            new_mem: *iog_mem_tpl
+        # Write the memory FIRST and read it back. If it did not store (a missing or broken
+        # helper), say nothing: silence, never a loop.
         - action: input_text.set_value
+          continue_on_error: true
           target:
             entity_id: input_text.iog_power_up_last_code
           data:
-            value: "{{ new_mem }}"
-        - variables:
-            notify_id: "iog_power_up_{{ new.code }}"
-            notify_title: "Power Up session"
-            notify_message: >-
-              A Power Up session starts at {{ new.start | timestamp_custom('%H:%M') }}.
-              Opt in through the Octopus email, then turn on "Power Up joined" in Home Assistant.
-              The house then charges the battery from the grid during the session.
-        - *iog_ss_notify
+            value: "{{ pick.day }}"
+        - wait_template: "{{ states('input_text.iog_power_up_last_code') == pick.day }}"
+          timeout: "00:00:05"
+          continue_on_timeout: true
+        - if:
+            - condition: template
+              value_template: "{{ states('input_text.iog_power_up_last_code') == pick.day }}"
+          then:
+            - variables:
+                notify_id: "iog_power_up_{{ pick.day }}"
+                notify_title: "Power Up session"
+                notify_message: >-
+                  {%- set dd = pick.day[8:10] ~ '-' ~ pick.day[5:7] ~ '-' ~ pick.day[2:4] -%}
+                  {%- set ns = namespace(ev=[], tk=[]) -%}
+                  {%- for x in pick.ev -%}{%- set ns.ev = ns.ev + [(x['st'] | timestamp_custom('%H:%M')) ~ '-' ~ (x['en'] | timestamp_custom('%H:%M'))] -%}{%- endfor -%}
+                  {%- for x in pick.tk -%}{%- set ns.tk = ns.tk + [(x['st'] | timestamp_custom('%H:%M')) ~ '-' ~ (x['en'] | timestamp_custom('%H:%M'))] -%}{%- endfor -%}
+                  {%- if ns.ev | length > 0 -%}
+                  Power Up session on {{ dd }}: {{ ns.ev | join(', ') }}.
+                  Opt in through the Octopus email, then turn on "Power Up joined" in Home Assistant.
+                  The house then charges the battery from the grid during the session.
+                  {% endif -%}
+                  {%- if ns.tk | length > 0 -%}
+                  Power Up slots you can buy on {{ dd }}: {{ ns.tk | join(', ') }}.
+                  Each costs {{ pick.tk[0]['cost'] | int }} tokens (you have {{ tokens_raw | float(0) | int }}). Book it in the Octopus app.
+                  The battery does NOT charge by itself for a token slot: use Force charge on the Inverter controls card.
+                  {%- endif -%}
+            - *iog_ss_notify
     # The owner turned the switch on: forget any stale stored end, start the 24 h deadline.
     - if:
         - condition: trigger

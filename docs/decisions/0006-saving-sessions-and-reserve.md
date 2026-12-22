@@ -23,8 +23,13 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
 - **`iog_power_down_join`** joins each offered session that starts later and is
   not in `joined_events` (match by id), then waits up to 5 min for the id to
   appear (up to 20 min: the Octopus coordinator refreshes about every 15 min, so a
-  shorter wait gives false FAILED messages). One phone message per code for joined, one for failed
-  a memory of the last few tokens (`joined:<code>`, `failed:<code>`) in `input_text.iog_power_down_last_code`, a comma list kept inside 100 characters by dropping the oldest whole token, so two codes never alternate for ever. It retries quietly until the start. The id compare is by string, because HA turns the numeric id into an int.
+  shorter wait gives false FAILED messages). Phone messages use the numeric session id, which only rises.
+  `input_text.iog_power_down_last_code` = `joined:<highest id told>,failed:<highest id told>`.
+  A message goes out only for an id above the stored one of that kind. Todo runs in
+  ascending id. The memory is written and read back BEFORE the message; if it did not
+  store, no message goes out (a missing helper gives silence, not a loop). A non-numeric
+  id is joined but never announced. An old-format or empty value counts as 0. There is no
+  capped list, so a code can never look new again. It retries quietly until the start. The id compare is by string, because HA turns the numeric id into an int.
 - **`iog_reserve_manager`** is the only writer of the inverter reserve. Base =
   `input_number.iog_reserve_soc` (default 10). From now to the start of a joined
   session that starts within 12 h: hold = min(95, base + ceil(hours x
@@ -59,12 +64,24 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   (`alert:<date>:<n|d>` in the same text helper). Zappi waits are 3 min (myenergi polls slowly). After a verified restore it
   waits 10 min, then sends one phone message if the Zappi draws over 200 W with no
   dispatch outside 23:30-05:30 (car charging at the day rate). A restore that is
-  still failing 10 min after the end sends a phone message every tick. With the
+  still failing 10 min after the end sends a phone message at most once per 30 min (only
+  on the 5 min tick at minute 00 or 30). The crash alert now keys on the date only
+  (`alert:<date>`), so a flapping dispatch cannot repeat it. With the
   event entity unavailable it restores once `iog_ev_restore_at` (the session end)
   has passed.
-- **`iog_power_up_notify`** sends one phone message per Power Up code (a comma
-  list of `c:<code>` tokens, same memory rule as the join). The owner opts in
-  through the Octopus email, then turns on `iog_power_up_joined`. The switch
+- **`iog_power_up_notify`** sends at most ONE phone message per session DATE.
+  `input_text.iog_power_up_last_code` holds the latest local date announced
+  (`YYYY-MM-DD`); only a strictly later date is announced; a value that is not a date
+  (the old `c:` list, empty) counts as none. One text covers the whole day (date as
+  dd-mm-yy plus the times). A session counts when it is in `events` (future, no token
+  needed: the owner opts in through the Octopus email, then turns on `iog_power_up_joined`)
+  or in `available_events` (a slot the owner BUYS with tokens) with availability not FULL,
+  a numeric `token_cost` and a known numeric token balance (`sensor.octopus_energy_<octopus_account>_octoplus_weekend_happy_hours`, not the points balance)
+  at least that cost. Too few or unknown tokens: no message. The token text says: it
+  costs N tokens, book it in the Octopus app, the battery does NOT charge by itself
+  (use Force charge on the Inverter controls card); `iog_offwindow_charge` reads only
+  `events`. The memory is written and read back BEFORE the notify; if it did not store,
+  nothing is sent. The switch
   covers ONE session: while it is on and no end is stored, the end of the earliest
   current or future session is stored once in `input_datetime.iog_power_up_until`.
   It goes off when now is past that end (no `known` test, no `last_changed`), and
@@ -106,8 +123,11 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   change the entity id). It matches existing helpers on id only. After the creates it
   reads get_states and exits non-zero, naming each helper entity that is missing.
   `iog_reserve_soc` has min 4.
-- The code memory holds about four long codes; with more sessions listed at once than
-  that, the oldest code can be announced again.
+- No capped list of codes remains. Phone messages are bound by a rising number (Power Down
+  id) or a rising date (Power Up), so a repeat is impossible by design.
+- The token balance is `octoplus_weekend_happy_hours` (live 0; `octoplus_points` is the
+  points balance, live 1672, and is never used as tokens). The integration plans to remove
+  this sensor in March 2027; after that the balance is unknown and token slots give silence.
 - `scripts/ha_inverter_card.py --octopus-account a_xxxxxxxx` creates the helpers
   WITHOUT `initial` (HA resets a helper with `initial` at every restart). Each default
   lives in the key `x_default`, which the script strips; right after a successful create
