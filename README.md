@@ -29,10 +29,10 @@ Decision: [ADR 0006](docs/decisions/0006-saving-sessions-and-reserve.md).
 | `iog_battery_guard` | Pauses discharge for Zappi charging or a dispatch. In a joined Power Down session a dispatch alone does not pause. Unknown Zappi keeps the pause. |
 | `iog_offwindow_charge` | The only force-charge starter. Reasons: a SMART dispatch, or a current Power Up session with `iog_power_up_joined` on. Never in 23:30-05:30 or in a joined Power Down session. |
 | `iog_night_charge_watchdog`, `iog_night_charge_morning_check` | Night slot checks. Only `iog_off_all` stops them. |
-| `iog_power_down_join` | Joins offered Power Down sessions. One phone message per numeric session id: memory `joined:<id>,failed:<id>` holds the highest id told, so it never repeats. |
+| `iog_power_down_join` | Joins offered Power Down sessions. Phone messages once per event: memory `joined:<id>,failed:<id>,p:<id>` (highest ids told, plus the one failed id still pending, so a late join is told as joined). Never on a timer. |
 | `iog_reserve_manager` | The only writer of the inverter reserve: base, or a hold before a joined session. `iog_off_power_down` alone keeps the base; `iog_off_all` releases a running hold to the base, then writes nothing. |
-| `iog_power_down_ev_block` | Stops the Zappi in a joined session only if the car really charges (over 200 W) or a dispatch is on; restores the saved mode after, then warns if the car charges at the day rate. Stopped must read back (marker) before a hand change counts; a failed stop is sent again; a lost flag with the Zappi still Stopped at a cheap rate gives one alert. |
-| `iog_power_up_notify` | At most ONE message per session date (memory = latest date announced, `YYYY-MM-DD`). Token slots count only when the token balance covers them, and the text says the battery does not charge by itself for them. `iog_power_up_joined` covers ONE session: its end is stored once in `iog_power_up_until`; the switch goes off after it. A 24 h deadline (`iog_power_up_deadline`) covers "on, no session known". |
+| `iog_power_down_ev_block` | Stops the Zappi in a joined session only if the car really charges (over 200 W) or a dispatch is on; restores the saved mode after, then warns if the car charges at the day rate. Stopped must read back (marker) before a hand change counts; a failed stop is sent again; a lost flag with the Zappi still Stopped at a cheap rate gives one alert. Every Zappi phone message is once per event (never on a timer), told through `iog_alert_told` (`s:`, `n:`, `o:`, `d:` slots). |
+| `iog_power_up_notify` | At most ONE message per session date and kind (memory `ev:<date>,tk:<date>`). Token slots count only when the token balance covers them, and the text says the battery does not charge by itself for them. `iog_power_up_joined` covers ONE session: its end is stored once in `iog_power_up_until`; the switch goes off after it. A 24 h deadline (`iog_power_up_deadline`) covers "on, no session known". |
 
 ### Helpers (made by `scripts/ha_inverter_card.py`, YAML in `ha/helpers/`)
 HA makes the entity id from the NAME in the create call. The script creates each helper with the id as its name
@@ -45,9 +45,9 @@ default fails, the script exits non-zero and prints the helper to set by hand.
   `iog_off_power_down`, `iog_off_auto_join`, `iog_off_ev_block`, `iog_off_power_up`.
 - State: `iog_zappi_stopped`, `iog_power_up_joined` (input_boolean);
   `iog_reserve_soc` (default 10, min 4), `iog_session_load_kw` (default 1.8) (input_number);
-  `iog_power_down_last_code`, `iog_power_up_last_code`, `iog_ev_block_skip` (input_text);
+  `iog_power_down_last_code`, `iog_power_up_last_code`, `iog_ev_block_skip`, `iog_alert_told` (input_text);
   `iog_hold_until`, `iog_ev_restore_at`, `iog_power_up_until`, `iog_power_up_deadline` (input_datetime);
-  `iog_zappi_saved_mode` (input_select).
+  `iog_zappi_saved_mode` (input_select). That is 20 helpers in all; `scripts/ha_inverter_card.py` creates the missing ones.
 
 ### Ids to replace
 - `<octopus_device>`: the device id in `binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching`.

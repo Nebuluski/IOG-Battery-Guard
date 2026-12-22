@@ -17,3 +17,9 @@ iog_ev_block_skip:
   min: 0
   max: 100
   x_default: ""
+iog_alert_told:
+  name: IOG Zappi alerts told
+  icon: mdi:text
+  min: 0
+  max: 100
+  x_default: ""

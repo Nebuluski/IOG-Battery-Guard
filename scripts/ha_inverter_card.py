@@ -41,7 +41,12 @@ SS_HELPERS = {
         "iog_power_up_joined",
     ),
     "input_number": ("iog_reserve_soc", "iog_session_load_kw"),
-    "input_text": ("iog_power_down_last_code", "iog_power_up_last_code", "iog_ev_block_skip"),
+    "input_text": (
+        "iog_power_down_last_code",
+        "iog_power_up_last_code",
+        "iog_ev_block_skip",
+        "iog_alert_told",
+    ),
     "input_datetime": (
         "iog_hold_until",
         "iog_ev_restore_at",

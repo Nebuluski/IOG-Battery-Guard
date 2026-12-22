@@ -738,6 +738,7 @@ def ev_branch(
     restore_at=0,
     flag_age=600,
     skip="",
+    told="",
     marker=False,
     zappi="500",
     dispatch="off",
@@ -757,6 +758,7 @@ def ev_branch(
         "input_boolean.iog_zappi_stopped": "on" if flag else "off",
         "input_select.iog_zappi_saved_mode": "Eco",
         "input_text.iog_ev_block_skip": skip,
+        "input_text.iog_alert_told": told,
         **{f"input_boolean.{o}": "on" for o in off},
     }
     attrs = {
@@ -866,8 +868,10 @@ def test_zappi_orphan_alert_branch(autos):
     assert ev_branch(autos, flag=True, **kw)[0] == "restore"
     # once per night: the same key blocks a second message
     _, ctx = ev_branch(autos, **kw)
-    assert ev_branch(autos, skip=ctx["alert_key"], **kw)[0] is None
-    assert ev_branch(autos, skip="alert:2026-12-21:n", **kw)[0] == "alert"
+    assert ev_branch(autos, told=f"o:{ctx['od']}", **kw)[0] is None
+    assert ev_branch(autos, told="o:2026-12-21", **kw)[0] == "alert"
+    # an old "alert:" value in the skip helper is harmless
+    assert ev_branch(autos, skip=f"alert:{ctx['od']}:n", **kw)[0] == "alert"
 
 
 def ev_seq(autos, which):
@@ -884,7 +888,9 @@ def test_zappi_triggers_include_dispatch_on_and_power_above_200(autos):
 
 def test_zappi_waits(autos):
     waits = [d for d in walk(autos["iog_power_down_ev_block"]["actions"]) if "wait_template" in d]
-    assert sorted(w["timeout"] for w in waits) == ["00:00:30", "00:03:00", "00:03:00", "00:03:00"]
+    long = sorted(w["timeout"] for w in waits if w["timeout"] != "00:00:05")
+    assert long == ["00:00:30", "00:03:00", "00:03:00", "00:03:00"]
+    assert "00:00:05" in [w["timeout"] for w in waits]  # the told-slot read back
 
 
 def test_zappi_stop_saves_clears_flags_and_checks_the_flag_before_the_call(autos):
@@ -964,7 +970,9 @@ def test_day_rate_notice_condition(autos, zappi, dispatch, hh, want):
     step = seq[-1]
     now = NOW.replace(hour=hh, minute=45 if hh == 23 else 0)
     fake = Fake({ZPOW: zappi, DISPATCH: dispatch}, now=now)
-    assert fake.truth(step["if"][0]["value_template"]) is want
+    ctx = {"told": ["", "", "", ""], "rk": 0}
+    assert fake.truth(step["if"][0]["value_template"], ctx) is want
+    assert fake.truth(step["if"][0]["value_template"], {**ctx, "told": ["", "", "", "0"]}) is False
     assert "iog_zappi_day_rate" in json.dumps(step["then"])
 
 
@@ -1333,7 +1341,7 @@ def test_join_ids_are_announced_once_and_the_memory_is_the_highest_id(autos):
     sent = run_ticks(sim, JOIN)
     assert sorted(set(sent)) == ["iog_power_down_9547", "iog_power_down_9548"]
     assert msgs(sent) == 2
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:0"
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:0,p:0"
 
 
 def test_join_failure_is_announced_once_but_retried_quietly(autos):
@@ -1341,12 +1349,13 @@ def test_join_failure_is_announced_once_but_retried_quietly(autos):
     sim = join_sim(autos, offers, join_ok=())
     sent = run_ticks(sim, JOIN, n=100)
     assert (
-        msgs(sent) == 2 and sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9548"
+        msgs(sent) == 2
+        and sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9548,p:9548"
     )
     sim.join_ok = {"A"}  # later the join works: "joined" is announced once
     sent = run_ticks(sim, JOIN, n=50, first=100)
     assert sent.count("iog_power_down_9547") == 3 and msgs(sent) == 1
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9547,failed:9548"
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9547,failed:9548,p:9548"
 
 
 def test_join_12_sessions_that_all_fail_give_one_message_each(autos):
@@ -1355,7 +1364,7 @@ def test_join_12_sessions_that_all_fail_give_one_message_each(autos):
     sent = run_ticks(sim, JOIN)
     assert msgs(sent) == 12
     assert all(sent.count(f"iog_power_down_{9000 + i}") == 3 for i in range(12))
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9011"
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9011,p:9011"
 
 
 @pytest.mark.parametrize(
@@ -1485,8 +1494,8 @@ def test_power_up_8_token_slots_with_too_few_or_unknown_tokens_give_no_message(
 def test_power_up_8_token_slots_with_2_tokens_give_exactly_one_message(autos, memory):
     sim = tokens_sim(autos, "2", memory=memory)
     sent = run_ticks(sim, PUN, step=5)
-    assert msgs(sent) == 1 and set(sent) == {"iog_power_up_2026-12-25"}
-    assert sim.s["input_text.iog_power_up_last_code"] == "2026-12-25"
+    assert msgs(sent) == 1 and set(sent) == {"iog_power_up_tk_2026-12-25"}
+    assert sim.s["input_text.iog_power_up_last_code"] == "ev:,tk:2026-12-25"
     (text,) = pu_texts(sim)
     assert "25-12-26" in text and "08:00-09:00" in text and "15:00-16:00" in text
     assert "2 tokens" in text and "Octopus app" in text
@@ -1527,7 +1536,7 @@ def test_power_up_a_later_date_gives_one_more_and_an_earlier_one_none(autos):
     assert msgs(run_ticks(sim, PUN, step=5)) == 1
     sim.fake.a[PU]["available_events"] = slots() + slots("2026-12-26")
     assert msgs(run_ticks(sim, PUN, step=5, first=1500)) == 1
-    assert sim.s["input_text.iog_power_up_last_code"] == "2026-12-26"
+    assert sim.s["input_text.iog_power_up_last_code"] == "ev:,tk:2026-12-26"
     sim.fake.a[PU]["available_events"] = slots("2026-12-24") + slots()
     assert run_ticks(sim, PUN, n=50, step=5, first=3000) == []
 
@@ -1631,74 +1640,175 @@ def test_power_up_changed_ts_variable_is_gone(autos):
 # ---- structure ------------------------------------------------------------------------------
 
 
-# ---- general: no automation may repeat a phone message on unchanged state ---------------------
+# ---- once per event: no automation may repeat a phone message on unchanged state ---------------
+
+TOLD = "input_text.iog_alert_told"
+RESTORE_AT = NOW.timestamp() - 1200  # the stuck session ended 20 min ago
+NIGHT_MIN = (23 * 60 + 45) - 15 * 60  # minutes after NOW (15:00) to 23:45
 
 
-def _join_stuck(autos):
-    return join_sim(autos, [offer(f"E{i}", 9000 + i, 2000 + i) for i in range(5)], join_ok=()), 1, 5
-
-
-def _zappi_overdue(autos):
-    sim = zsim(autos, [], mode="Stopped")  # flag on, restore never lands, 20 min overdue
+def zstuck(autos, plug="EV Connected", told=""):
+    """Flag on, Zappi Stopped, the restore never lands, the session is 20 min over."""
+    sim = zsim(autos, [], mode="Stopped", plug=plug)
     sim.lag = True
     sim.s[FLAG] = "on"
     sim.s["input_select.iog_zappi_saved_mode"] = "Eco"
+    sim.s[TOLD] = told
     sim.fake.c[FLAG] = NOW - SEC(hours=2)
-    sim.fake.a["input_datetime.iog_ev_restore_at"] = {"timestamp": NOW.timestamp() - 1200}
-    return sim, 5, 300 // 6 + 1  # at most one per 30 min over 300 ticks of 5 min
+    sim.fake.a["input_datetime.iog_ev_restore_at"] = {"timestamp": RESTORE_AT}
+    return sim
 
 
-def _zappi_orphan(autos):
-    sim = zsim(autos, [], mode="Stopped", dispatch="on")  # flag lost, Stopped, dispatch flapping
-    return sim, 5, 2  # 25 h: at most one per date key
+def flapping_orphan(autos, refuse=False):
+    """Flag lost, Zappi Stopped, car plugged in, the dispatch sensor flaps every tick."""
+    sim = zsim(autos, [session(-300, 60)], mode="Stopped")
+    sim.s[TOLD] = ""
+    if refuse:
+        sim.refuse = {TOLD}
+    sent = []
+    for i in range(300):
+        sim.s[DISPATCH] = "on" if i % 2 == 0 else "off"
+        sim.tick(EV, i)
+        sent += sim.phone
+    return sent
 
 
-def _power_up_tokens(autos):
-    return tokens_sim(autos, "2"), 5, 1
+def _join_stuck(autos):
+    return join_sim(autos, [offer(f"E{i}", 9000 + i, 2000 + i) for i in range(5)], join_ok=())
 
 
-NOTIFIERS = {
-    JOIN: _join_stuck,
-    EV: None,  # two scenarios below
-    PUN: _power_up_tokens,
+CAPS = {  # every automation that sends a phone message needs an entry
+    JOIN: "scenario",
+    EV: "scenario",
+    PUN: "scenario",
+    "iog_night_charge_watchdog": "clock",
+    "iog_night_charge_morning_check": "clock",
 }
 
 
-def test_every_notifying_automation_in_the_file_has_a_repeat_test(autos):
-    text = SS_PATH.read_text(encoding="utf-8")
-    ids = {
-        a["id"]
-        for a in yaml.safe_load(
-            text.replace("<octopus_account>", ACC).replace("<octopus_device>", DEV)
-        )
-    }
+def test_every_notifying_automation_in_both_files_has_a_cap(autos):
     notifying = {
-        i
-        for i in ids
-        if i in ("iog_power_down_join", "iog_power_down_ev_block", "iog_power_up_notify")
+        aid
+        for aid, a in autos.items()
+        if any(str(d.get("action", "")).startswith("notify.") for d in walk(a))
     }
-    assert notifying == set(NOTIFIERS)  # a new notifier must be added to NOTIFIERS
+    assert notifying == set(CAPS)  # a new notifier must get a cap and a test
 
 
-@pytest.mark.parametrize("scenario", [_join_stuck, _zappi_overdue, _zappi_orphan, _power_up_tokens])
-def test_300_ticks_of_unchanged_state_never_exceed_the_message_cap(autos, scenario):
-    sim, step, cap = scenario(autos)
-    auto_id = {_join_stuck: JOIN, _power_up_tokens: PUN}.get(scenario, EV)
-    sent = run_ticks(sim, auto_id, n=300, step=step)
-    assert msgs(sent) <= cap
-    assert msgs(sent) >= 1 if scenario is not _zappi_orphan else True
+def test_clock_notifiers_have_no_tick_trigger(autos):
+    for aid, kind in CAPS.items():
+        if kind == "clock":
+            kinds = {tr["trigger"] for tr in autos[aid]["triggers"]}
+            assert kinds <= {"time", "homeassistant"}, aid
 
 
-def test_guard_phone_messages_come_only_from_clock_triggers(autos):
-    for aid in ("iog_night_charge_watchdog", "iog_night_charge_morning_check"):
-        kinds = {tr["trigger"] for tr in autos[aid]["triggers"]}
-        assert kinds <= {"time", "homeassistant"}, aid  # no state or time_pattern tick
-    for aid, a in autos.items():
-        if aid in ("iog_night_charge_watchdog", "iog_night_charge_morning_check"):
-            continue
-        assert not any(str(d.get("action", "")).startswith("notify.") for d in walk(a)) or (
-            aid in NOTIFIERS
-        ), aid
+@pytest.mark.parametrize(
+    "name,make,auto_id,step,n,want",
+    [
+        ("join 5 failing", _join_stuck, JOIN, 1, 300, 5),
+        ("stuck zappi, car plugged", zstuck, EV, 5, 288, 2),  # still STOPPED + one night reminder
+        ("stuck zappi, car away", lambda a: zstuck(a, plug="EV Disconnected"), EV, 5, 288, 1),
+        ("power up 8 token slots", lambda a: tokens_sim(a, "2"), PUN, 5, 300, 1),
+    ],
+)
+def test_unchanged_state_gives_exactly_the_wanted_messages(
+    autos, name, make, auto_id, step, n, want
+):
+    sent = run_ticks(make(autos), auto_id, n=n, step=step)
+    assert msgs(sent) == want, name  # the first wanted alert goes out AND nothing repeats
+
+
+def test_orphan_alert_with_a_flapping_dispatch_is_exactly_one(autos):
+    assert msgs(flapping_orphan(autos)) == 1
+
+
+def test_zappi_alerts_stay_silent_on_the_phone_when_the_helper_refuses(autos):
+    assert flapping_orphan(autos, refuse=True) == []  # o
+    sim = zstuck(autos)  # s (and n never gets a turn)
+    sim.refuse = {TOLD}
+    assert run_ticks(sim, EV, n=288, step=5) == []
+    assert any(n == "persistent_notification.create" for n, _ in sim.log)  # the notice still shows
+    sim = zstuck(autos, told=f"s:{int(RESTORE_AT)},n:,o:,d:")  # n
+    assert (
+        msgs(run_ticks(zstuck(autos, told=f"s:{int(RESTORE_AT)},n:,o:,d:"), EV, 1, 5, NIGHT_MIN))
+        == 1
+    )
+    sim.refuse = {TOLD}
+    assert run_ticks(sim, EV, n=1, step=5, first=NIGHT_MIN) == []
+    sim = stopped_for_the_session(autos)  # d
+    sim.refuse = {TOLD}
+    sim.tick(EV, 71)
+    assert sim.phone == []
+    sim = stopped_for_the_session(autos)
+    sim.tick(EV, 71)
+    assert "iog_zappi_day_rate" in sim.phone
+
+
+def test_session_that_vanishes_and_returns_gives_one_day_rate_notice(autos):
+    sim = zsim(autos, SESSION)
+    sim.s[TOLD] = ""
+    sent = []
+    for i in range(4):
+        sim.fake.a[PD]["joined_events"] = SESSION
+        sim.tick(EV, 12 + 10 * i)  # stop
+        sent += sim.phone
+        sim.fake.a[PD]["joined_events"] = []
+        sim.tick(EV, 17 + 10 * i)  # session gone: restore
+        sent += sim.phone
+    assert sent.count("iog_zappi_day_rate") == 3  # one message, three devices
+
+
+def test_failed_join_that_later_succeeds_is_told_as_joined(autos):
+    offers = [offer("A", 9547, 400), offer("B", 9548, 500)]
+    sim = join_sim(autos, offers, join_ok={"B"})
+    run_ticks(sim, JOIN, n=20)
+    sim.join_ok = {"A", "B"}
+    run_ticks(sim, JOIN, n=20, first=20)
+    titles = {}
+    for n, d in sim.log:
+        if n == "persistent_notification.create":
+            titles.setdefault(d["notification_id"], []).append(d["title"])
+    assert titles["iog_power_down_9547"] == ["Power Down join FAILED", "Power Down session joined"]
+    assert titles["iog_power_down_9548"] == ["Power Down session joined"]
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:9547,p:0"
+
+
+def test_power_up_a_token_date_cannot_silence_a_free_session(autos):
+    ev = pu_item("A", 600, 60)
+    sim = tokens_sim(autos, "2", avail=[], events=PAST_PUBLIC + [ev], memory="ev:,tk:2099-01-01")
+    sent = run_ticks(sim, PUN, n=50, step=5)
+    assert msgs(sent) == 1 and set(sent) == {"iog_power_up_ev_2026-12-23"}
+    sim = tokens_sim(autos, "2", events=PAST_PUBLIC + [ev])  # both kinds: one each
+    sent = run_ticks(sim, PUN, n=50, step=5)
+    assert msgs(sent) == 2
+    assert sim.s["input_text.iog_power_up_last_code"] == "ev:2026-12-23,tk:2026-12-25"
+
+
+@pytest.mark.parametrize("key", ["id", "code", "start", "end", "octopoints_per_kwh"])
+def test_join_offer_with_a_missing_key_does_not_raise(autos, key):
+    o = {k: v for k, v in offer("A", 9547, 400).items() if k != key}
+    run_ticks(join_sim(autos, [o]), JOIN, n=3)
+
+
+@pytest.mark.parametrize("key", ["id", "start", "end"])
+def test_joined_event_with_a_missing_key_does_not_raise(autos, key):
+    j = {k: v for k, v in session(60).items() if k != key}
+    run_ticks(join_sim(autos, [offer("A", 9547, 400)], join_ok=()), JOIN, n=1)
+    sim = join_sim(autos, [offer("A", 9547, 400)])
+    sim.fake.a[PD]["joined_events"] = [j]
+    sim.s.update({"input_number.iog_reserve_soc": "10", SOC: "50", RES: "10"})
+    for aid in (JOIN, "iog_reserve_manager", EV):
+        sim.tick(aid, 0)
+    sim = zsim(autos, [j])
+    sim.tick(EV, 15)
+
+
+@pytest.mark.parametrize("key", ["token_cost", "availability", "code", "start", "end"])
+def test_power_up_slot_with_a_missing_key_does_not_raise(autos, key):
+    bad = {k: v for k, v in slot(8).items() if k != key}
+    run_ticks(tokens_sim(autos, "2", avail=[bad, *slots()[1:]]), PUN, n=3, step=5)
+    ev = {k: v for k, v in pu_item("A", 600, 60).items() if k != key}
+    run_ticks(tokens_sim(autos, "2", avail=[], events=[ev]), PUN, n=3, step=5)
 
 
 def test_ids_are_unique_across_both_files():
