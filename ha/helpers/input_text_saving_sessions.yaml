@@ -23,3 +23,15 @@ iog_alert_told:
   min: 0
   max: 100
   x_default: ""
+iog_power_up_ev_told:
+  name: IOG Power Up free sessions told
+  icon: mdi:text
+  min: 0
+  max: 255
+  x_default: ""
+iog_power_up_tk_told:
+  name: IOG Power Up token dates told
+  icon: mdi:text
+  min: 0
+  max: 255
+  x_default: ""

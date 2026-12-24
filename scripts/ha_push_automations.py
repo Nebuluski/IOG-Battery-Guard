@@ -6,7 +6,9 @@ Files: iog_battery_guard.yaml and iog_saving_sessions.yaml. A duplicate automati
 across the files is an error (exit 2, nothing is sent).
 Reads HA_BASE_URL and HA_TOKEN from <repo root>/.env. Never prints the token.
 Safe to run twice: each automation is overwritten by id. Then it calls automation.reload.
-Run ha_inverter_card.py first: the automations need its input_* helpers.
+Run ha_inverter_card.py first: the automations need its input_* helpers. Before any POST it
+checks that every iog_ helper named in the two YAML files exists in HA (list derived from the
+YAML). A missing one is named, nothing is pushed, exit 1.
 Exit 0 on success, 1 on any HTTP error, 2 on bad flags, duplicate ids or a missing .env value.
 """
 
@@ -30,6 +32,9 @@ ENV = ROOT / ".env"
 PLACEHOLDER = "<octopus_device>"
 ACCOUNT_PLACEHOLDER = "<octopus_account>"
 ACCOUNT_RE = re.compile(r"^a_[0-9a-z]{8}$")
+HELPER_RE = re.compile(
+    r"\binput_(?:boolean|number|text|datetime|select)\.iog_[a-z0-9]+(?:_[a-z0-9]+)*"
+)
 
 
 def read_env(path):
@@ -71,6 +76,35 @@ def render_all(device, account, paths=None):
             seen[a["id"]] = p.name
             autos.append(a)
     return autos
+
+
+def required_helpers(paths=None):
+    """Every iog_ helper entity id named in the automation files (derived, never hard-coded)."""
+    found = set()
+    for p in paths or SRCS:
+        # Parsed YAML, not raw text: a comment can never add a name.
+        for s in _strings(yaml.safe_load(p.read_text(encoding="utf-8"))):
+            found |= set(HELPER_RE.findall(s))
+    return sorted(found)
+
+
+def _strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings(v)
+
+
+def fetch_entity_ids(base, token):
+    """Return the set of entity ids HA knows (GET /api/states). Raises on a network error."""
+    req = urllib.request.Request(base + "/api/states", headers={"Authorization": "Bearer " + token})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return {s["entity_id"] for s in json.loads(r.read())}
 
 
 def post(base, token, path, body):
@@ -132,6 +166,18 @@ def main(argv):
     if not base or not token:
         print("error: set HA_BASE_URL and HA_TOKEN in .env", file=sys.stderr)
         return 2
+    try:
+        have = fetch_entity_ids(base, token)
+    except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
+        print(f"error: cannot read the HA states to check the helpers: {e}", file=sys.stderr)
+        return 1
+    missing = [h for h in required_helpers() if h not in have]
+    if missing:
+        print("error: these helpers do not exist in HA (nothing was pushed):", file=sys.stderr)
+        for h in missing:
+            print(f"  {h}", file=sys.stderr)
+        print("Run scripts/ha_inverter_card.py first, then push again.", file=sys.stderr)
+        return 1
     ok = True
     for a in autos:
         st = post(base, token, f"/api/config/automation/config/{a['id']}", a)

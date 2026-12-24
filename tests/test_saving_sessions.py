@@ -124,6 +124,7 @@ class Fake:
             is_number=is_number,
             as_timestamp=ha_as_timestamp,
             now=lambda: self.now,
+            timedelta=datetime.timedelta,
         )
         return env
 
@@ -1341,7 +1342,7 @@ def test_join_ids_are_announced_once_and_the_memory_is_the_highest_id(autos):
     sent = run_ticks(sim, JOIN)
     assert sorted(set(sent)) == ["iog_power_down_9547", "iog_power_down_9548"]
     assert msgs(sent) == 2
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:0,p:0"
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:0"
 
 
 def test_join_failure_is_announced_once_but_retried_quietly(autos):
@@ -1350,7 +1351,7 @@ def test_join_failure_is_announced_once_but_retried_quietly(autos):
     sent = run_ticks(sim, JOIN, n=100)
     assert (
         msgs(sent) == 2
-        and sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9548,p:9548"
+        and sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9548,p:9547,p:9548"
     )
     sim.join_ok = {"A"}  # later the join works: "joined" is announced once
     sent = run_ticks(sim, JOIN, n=50, first=100)
@@ -1358,13 +1359,18 @@ def test_join_failure_is_announced_once_but_retried_quietly(autos):
     assert sim.s["input_text.iog_power_down_last_code"] == "joined:9547,failed:9548,p:9548"
 
 
-def test_join_12_sessions_that_all_fail_give_one_message_each(autos):
+def test_join_12_sessions_that_all_fail_fill_the_list_then_stay_silent(autos):
     offers = [offer(f"EVENT_{i}", 9000 + i, 1000 + i) for i in range(12)]
     sim = join_sim(autos, offers, join_ok=())
     sent = run_ticks(sim, JOIN)
-    assert msgs(sent) == 12
-    assert all(sent.count(f"iog_power_down_{9000 + i}") == 3 for i in range(12))
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:0,failed:9011,p:9011"
+    # 100 characters hold 11 pending ids: the 12th is NOT told (a live entry is never dropped)
+    assert msgs(sent) == 11
+    assert all(sent.count(f"iog_power_down_{9000 + i}") == 3 for i in range(11))
+    assert "iog_power_down_9011" not in sent
+    mem = sim.s["input_text.iog_power_down_last_code"]
+    assert len(mem) <= 100 and mem.count("p:") == 11
+    assert any(n == "logbook.log" and "list is full" in d["message"] for n, d in sim.log)
+    assert run_ticks(sim, JOIN, n=300, first=300) == []  # a FULL list gives 0 further messages
 
 
 @pytest.mark.parametrize(
@@ -1464,7 +1470,9 @@ PAST_PUBLIC = [  # 23 past public sessions: string codes "1".."24", no token_cos
 
 def tokens_sim(autos, tokens, avail=None, events=None, memory=""):
     sim = pu_sim(
-        autos, events=PAST_PUBLIC if events is None else events, available=avail or slots()
+        autos,
+        events=PAST_PUBLIC if events is None else events,
+        available=slots() if avail is None else avail,
     )
     sim.s[TOKENS] = tokens
     sim.s["input_text.iog_power_up_last_code"] = memory
@@ -1495,7 +1503,8 @@ def test_power_up_8_token_slots_with_2_tokens_give_exactly_one_message(autos, me
     sim = tokens_sim(autos, "2", memory=memory)
     sent = run_ticks(sim, PUN, step=5)
     assert msgs(sent) == 1 and set(sent) == {"iog_power_up_tk_2026-12-25"}
-    assert sim.s["input_text.iog_power_up_last_code"] == "ev:,tk:2026-12-25"
+    assert sim.s["input_text.iog_power_up_tk_told"] == "t:2026-12-25"
+    assert sim.s["input_text.iog_power_up_last_code"] == memory  # the old value is read only
     (text,) = pu_texts(sim)
     assert "25-12-26" in text and "08:00-09:00" in text and "15:00-16:00" in text
     assert "2 tokens" in text and "Octopus app" in text
@@ -1531,14 +1540,15 @@ def test_power_up_only_the_affordable_slots_are_listed(autos):
     assert "09:00-10:00" in text and "08:00" not in text and "10:00-11:00" not in text
 
 
-def test_power_up_a_later_date_gives_one_more_and_an_earlier_one_none(autos):
+def test_power_up_a_later_date_gives_one_more_and_an_earlier_new_date_is_told_too(autos):
     sim = tokens_sim(autos, "2")
     assert msgs(run_ticks(sim, PUN, step=5)) == 1
     sim.fake.a[PU]["available_events"] = slots() + slots("2026-12-26")
-    assert msgs(run_ticks(sim, PUN, step=5, first=1500)) == 1
-    assert sim.s["input_text.iog_power_up_last_code"] == "ev:,tk:2026-12-26"
-    sim.fake.a[PU]["available_events"] = slots("2026-12-24") + slots()
-    assert run_ticks(sim, PUN, n=50, step=5, first=3000) == []
+    assert msgs(run_ticks(sim, PUN, n=20, step=5, first=1500)) == 1
+    assert sim.s["input_text.iog_power_up_tk_told"] == "t:2026-12-25,t:2026-12-26"
+    sim.fake.a[PU]["available_events"] = slots("2026-12-24") + slots() + slots("2026-12-26")
+    assert msgs(run_ticks(sim, PUN, n=20, step=5, first=1600)) == 1  # an EARLIER new date
+    assert run_ticks(sim, PUN, n=300, step=5, first=1700) == []
 
 
 def test_power_up_events_sessions_need_no_tokens_and_keep_the_promise(autos):
@@ -1553,10 +1563,10 @@ def test_power_up_events_sessions_need_no_tokens_and_keep_the_promise(autos):
 
 def test_power_up_memory_helper_that_never_stores_gives_silence(autos):
     sim = tokens_sim(autos, "2")
-    sim.refuse = {"input_text.iog_power_up_last_code"}
+    sim.refuse = {"input_text.iog_power_up_tk_told"}
     assert run_ticks(sim, PUN, step=5) == []
     sim = tokens_sim(autos, "0", avail=[], events=PAST_PUBLIC + [pu_item("A", 600, 60)])
-    sim.refuse = {"input_text.iog_power_up_last_code"}
+    sim.refuse = {"input_text.iog_power_up_ev_told"}
     assert run_ticks(sim, PUN, step=5) == []
 
 
@@ -1770,18 +1780,19 @@ def test_failed_join_that_later_succeeds_is_told_as_joined(autos):
             titles.setdefault(d["notification_id"], []).append(d["title"])
     assert titles["iog_power_down_9547"] == ["Power Down join FAILED", "Power Down session joined"]
     assert titles["iog_power_down_9548"] == ["Power Down session joined"]
-    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:9547,p:0"
+    assert sim.s["input_text.iog_power_down_last_code"] == "joined:9548,failed:9547"
 
 
 def test_power_up_a_token_date_cannot_silence_a_free_session(autos):
     ev = pu_item("A", 600, 60)
     sim = tokens_sim(autos, "2", avail=[], events=PAST_PUBLIC + [ev], memory="ev:,tk:2099-01-01")
     sent = run_ticks(sim, PUN, n=50, step=5)
-    assert msgs(sent) == 1 and set(sent) == {"iog_power_up_ev_2026-12-23"}
+    assert msgs(sent) == 1 and set(sent) == {f"iog_power_up_ev_{int(ha_as_timestamp(ev['start']))}"}
     sim = tokens_sim(autos, "2", events=PAST_PUBLIC + [ev])  # both kinds: one each
     sent = run_ticks(sim, PUN, n=50, step=5)
     assert msgs(sent) == 2
-    assert sim.s["input_text.iog_power_up_last_code"] == "ev:2026-12-23,tk:2026-12-25"
+    assert sim.s["input_text.iog_power_up_ev_told"] == f"e:{int(ha_as_timestamp(ev['start']))}"
+    assert sim.s["input_text.iog_power_up_tk_told"] == "t:2026-12-25"
 
 
 @pytest.mark.parametrize("key", ["id", "code", "start", "end", "octopoints_per_kwh"])
@@ -1809,6 +1820,123 @@ def test_power_up_slot_with_a_missing_key_does_not_raise(autos, key):
     run_ticks(tokens_sim(autos, "2", avail=[bad, *slots()[1:]]), PUN, n=3, step=5)
     ev = {k: v for k, v in pu_item("A", 600, 60).items() if k != key}
     run_ticks(tokens_sim(autos, "2", avail=[], events=[ev]), PUN, n=3, step=5)
+
+
+# ---- IOG-30 review fixes: one test per finding, using the failure itself --------------------
+
+
+def ev_item(day, hour, code="X"):
+    return {
+        "code": code,
+        "start": f"{day}T{hour:02d}:00:00+00:00",
+        "end": f"{day}T{hour + 1:02d}:00:00+00:00",
+    }
+
+
+EV_TOLD = "input_text.iog_power_up_ev_told"
+
+
+def test_f1_free_sessions_on_the_same_or_an_earlier_date_are_still_told(autos):
+    a = ev_item("2026-12-28", 17, "A")
+    sim = tokens_sim(autos, "0", avail=[], events=[a])
+    assert msgs(run_ticks(sim, PUN, n=20, step=5)) == 1
+    b, c = ev_item("2026-12-27", 17, "B"), ev_item("2026-12-28", 18, "C")
+    sim.fake.a[PU]["events"] = [a, b, c]
+    sent = run_ticks(sim, PUN, n=20, step=5, first=100)
+    assert msgs(sent) == 1  # ONE message covers both new sessions
+    text = pu_texts(sim)[-1]
+    assert "27-12-26 17:00-18:00" in text and "28-12-26 18:00-19:00" in text
+    assert "28-12-26 17:00" not in text  # the first one was told already
+    assert sim.s[EV_TOLD].count("e:") == 3
+    assert run_ticks(sim, PUN, n=300, step=5, first=200) == []
+
+
+def test_f1_old_live_formats_cause_no_repeat_and_no_error(autos):
+    a = ev_item("2026-12-28", 17, "A")
+    for old in ("ev:2026-12-28,tk:2026-12-26", OLD_MEM, "ev:,tk:", "garbage", "unknown"):
+        sim = tokens_sim(autos, "0", avail=[], events=[a], memory=old)
+        sent = run_ticks(sim, PUN, n=100, step=5)
+        assert msgs(sent) == (0 if old.startswith("ev:2026-12-28") else 1), old
+
+
+def test_f1_a_full_free_list_gives_silence_not_a_repeat(autos):
+    full = ",".join(f"e:{int(NOW.timestamp()) + 86400 * 30 + i}" for i in range(19))
+    assert len(full) <= 255
+    sim = tokens_sim(autos, "0", avail=[], events=[ev_item("2026-12-28", 17)])
+    sim.s[EV_TOLD] = full
+    assert run_ticks(sim, PUN, n=300, step=5) == []
+    assert sim.s[EV_TOLD] == full  # nothing dropped to make room
+    assert any(n == "logbook.log" and "list is full" in d["message"] for n, d in sim.log)
+
+
+def test_f2_one_alert_in_a_run_when_overdue_and_a_switch_is_on(autos):
+    sim = zstuck(autos)
+    sim.s["input_boolean.iog_off_all"] = "on"
+    sim.tick(EV, 0)
+    assert msgs(sim.phone) == 1
+    sim.tick(EV, 5)
+    assert sim.phone == []
+
+
+def test_f3_a_daytime_orphan_does_not_silence_the_night(autos):
+    sim = zsim(autos, [session(-300, 60)], mode="Stopped", dispatch="on")
+    sim.s[TOLD] = ""
+    sent = []
+    for i in range(600):  # 15:00 to 01:00, the dispatch flaps every tick
+        sim.s[DISPATCH] = "on" if i % 2 == 0 else "off"
+        sim.tick(EV, i)
+        sent += sim.phone
+    assert msgs(sent) == 2
+    assert sim.s[TOLD].count("o:2026-12-22") == 1 and "n,o:2026-12-22n" not in sim.s[TOLD]
+
+
+def test_f4_every_failed_id_that_later_joins_is_told_as_joined(autos):
+    offers = [offer("A", 9547, 400), offer("B", 9548, 500)]
+    sim = join_sim(autos, offers, join_ok=())
+    run_ticks(sim, JOIN, n=10)
+    sim.join_ok = {"B"}
+    run_ticks(sim, JOIN, n=10, first=10)
+    sim.join_ok = {"A", "B"}
+    run_ticks(sim, JOIN, n=10, first=20)
+    titles = {}
+    for n, d in sim.log:
+        if n == "persistent_notification.create":
+            titles.setdefault(d["notification_id"], []).append(d["title"])
+    assert titles["iog_power_down_9547"] == ["Power Down join FAILED", "Power Down session joined"]
+    assert titles["iog_power_down_9548"] == ["Power Down join FAILED", "Power Down session joined"]
+    assert run_ticks(sim, JOIN, n=300, first=30) == []
+
+
+def persistent_per_tick(sim, auto_id, n=3):
+    out = []
+    for i in range(n):
+        before = len(sim.log)
+        sim.tick(auto_id, i)
+        out.append(
+            (
+                len(sim.phone),
+                [d for k, d in sim.log[before:] if k == "persistent_notification.create"],
+            )
+        )
+    return out
+
+
+def test_f5_a_broken_helper_gives_no_phone_message_and_one_persistent_notice(autos):
+    sim = zsim(autos, [session(-300, 60)], mode="Stopped", dispatch="on")
+    sim.refuse = {TOLD}
+    for phone, notes in persistent_per_tick(sim, EV):
+        assert phone == 0 and [n["notification_id"] for n in notes] == ["iog_alert_helper_broken"]
+        assert "iog_alert_told" in notes[0]["message"] and "Zappi is Stopped" in notes[0]["message"]
+    sim = join_sim(autos, [offer("A", 9547, 400)], join_ok={"A"})
+    sim.refuse = {"input_text.iog_power_down_last_code"}
+    for phone, notes in persistent_per_tick(sim, JOIN, n=1):  # later ticks: nothing to join
+        assert phone == 0 and [n["notification_id"] for n in notes] == [
+            "iog_power_down_9547_memory"
+        ]
+    sim = tokens_sim(autos, "0", avail=[], events=[ev_item("2026-12-28", 17)])
+    sim.refuse = {EV_TOLD}
+    for phone, notes in persistent_per_tick(sim, PUN):
+        assert phone == 0 and len(notes) == 1 and notes[0]["notification_id"].endswith("_memory")
 
 
 def test_ids_are_unique_across_both_files():
@@ -1905,3 +2033,88 @@ def test_no_real_account_or_device_value_in_the_repo_files():
         text = p.read_text(encoding="utf-8")
         assert "<octopus_account>" in text and not re.search(r"octopus_energy_a_[0-9a-f]{8}", text)
         assert not re.search(r"octopus_energy_00000000", text)
+
+
+# ---- last review fixes ---------------------------------------------------------------------
+
+
+def free_events(n, day="2026-12-28", first_hour=0):
+    return [ev_item(day, first_hour + i, f"S{i}") for i in range(n)]
+
+
+def tag_epochs(sim):
+    return sim.s[EV_TOLD].count("e:")
+
+
+def test_8_free_sessions_at_once_give_one_message_with_all_8_times(autos):
+    sim = tokens_sim(autos, "0", avail=[], events=free_events(8, first_hour=8))
+    sent = run_ticks(sim, PUN, n=300, step=5)
+    assert msgs(sent) == 1 and tag_epochs(sim) == 8
+    (text,) = pu_texts(sim)
+    for h in range(8, 16):
+        assert f"{h:02d}:00-{h + 1:02d}:00" in text
+
+
+def test_8_token_slots_plus_8_free_sessions_give_two_messages(autos):
+    sim = tokens_sim(autos, "2", events=free_events(8, first_hour=8))
+    sent = run_ticks(sim, PUN, n=300, step=5)
+    assert msgs(sent) == 2 and tag_epochs(sim) == 8
+    assert sim.s["input_text.iog_power_up_tk_told"] == "t:2026-12-25"
+
+
+def test_6_free_sessions_then_2_more_give_one_message_each_time(autos):
+    evs = free_events(8, first_hour=8)
+    sim = tokens_sim(autos, "0", avail=[], events=evs[:6])
+    assert msgs(run_ticks(sim, PUN, n=20, step=5)) == 1
+    sim.fake.a[PU]["events"] = evs
+    assert msgs(run_ticks(sim, PUN, n=20, step=5, first=100)) == 1
+    assert "14:00-15:00" in pu_texts(sim)[-1] and "08:00-09:00" not in pu_texts(sim)[-1]
+    assert tag_epochs(sim) == 8
+    assert run_ticks(sim, PUN, n=300, step=5, first=200) == []
+
+
+def test_duplicate_start_times_are_listed_and_stored_once(autos):
+    evs = free_events(2, first_hour=8)
+    sim = tokens_sim(autos, "0", avail=[], events=[evs[0], dict(evs[0], code="DUP"), evs[1]])
+    assert msgs(run_ticks(sim, PUN, n=20, step=5)) == 1
+    assert tag_epochs(sim) == 2 and pu_texts(sim)[-1].count("08:00-09:00") == 1
+
+
+def test_30_free_sessions_at_once_announce_those_that_fit_then_stay_silent(autos):
+    evs = [ev_item("2026-12-28", 0, "A")] + [
+        {"code": str(i), "start": at(60 * (24 + i)), "end": at(60 * (25 + i))} for i in range(29)
+    ]
+    sim = tokens_sim(autos, "0", avail=[], events=evs)
+    sent = run_ticks(sim, PUN, n=300, step=1)  # 5 h: no listed session has started yet
+    assert msgs(sent) == 1
+    told = sim.s[EV_TOLD]
+    assert 0 < tag_epochs(sim) < 30 and len(told) <= 255
+    # the earliest sessions were taken, in start order, and each is listed once
+    epochs = sorted(int(x[2:]) for x in told.split(","))
+    assert epochs == sorted(epochs) and len(set(epochs)) == len(epochs)
+    assert any(n == "logbook.log" and "list is full" in d["message"] for n, d in sim.log)
+
+
+def test_ev_and_tk_helpers_hold_255_characters():
+    conf = yaml.safe_load((ROOT / "ha" / "helpers" / "input_text_saving_sessions.yaml").read_text())
+    assert conf["iog_power_up_ev_told"]["max"] == 255 and conf["iog_power_up_tk_told"]["max"] == 255
+    assert conf["iog_power_down_last_code"]["max"] == 100
+
+
+def test_night_date_key_uses_local_time_across_both_clock_changes(autos):
+    zi = pytest.importorskip("zoneinfo")
+    try:
+        london = zi.ZoneInfo("Europe/London")
+    except zi.ZoneInfoNotFoundError:
+        pytest.skip("no tz database")
+
+    def key(y, m, d, hh, mm):
+        now = datetime.datetime(y, m, d, hh, mm, tzinfo=london)
+        return ev_branch(autos, now=now, mode="Stopped", joined=[])[1]["od"]
+
+    # autumn change 25-10-26 (02:00 BST -> 01:00 GMT): one night key across it
+    assert key(2026, 10, 24, 23, 45) == key(2026, 10, 25, 3, 0) == "2026-10-24n"
+    assert key(2026, 10, 25, 6, 0) == "2026-10-25d"
+    # spring change 28-03-27 (01:00 GMT -> 02:00 BST)
+    assert key(2027, 3, 27, 23, 45) == key(2027, 3, 28, 2, 30) == "2027-03-27n"
+    assert key(2027, 3, 28, 14, 0) == "2027-03-28d"

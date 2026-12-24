@@ -24,9 +24,9 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   not in `joined_events` (match by id), then waits up to 5 min for the id to
   appear (up to 20 min: the Octopus coordinator refreshes about every 15 min, so a
   shorter wait gives false FAILED messages). Phone messages use the numeric session id, which only rises.
-  `input_text.iog_power_down_last_code` = `joined:<highest id told>,failed:<highest id told>,p:<pending id>`.
+  `input_text.iog_power_down_last_code` = `joined:<highest id told>,failed:<highest id told>` plus one `p:<id>` per pending failed id.
   A joined message goes out for an id above the stored joined id, or for the id in `p` (told
-  FAILED, not yet told joined: only the highest one is kept). A failed message goes out for an id
+  FAILED, not yet told joined: a LIST, so every failed id that later joins is told). A failed message goes out for an id
   above the stored failed id; its text says to check the Octopus app. Todo runs in
   ascending id. The memory is written and read back BEFORE the message; if it did not
   store, no message goes out (a missing helper gives silence, not a loop). A non-numeric
@@ -72,17 +72,26 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   (one message for both). `n` = one reminder for the same key at the first tick inside
   23:30-05:30 with the flag on, the mode Stopped and a car plugged in, so a stuck Zappi gives two
   messages at most. `o` = the orphan alert, once per night date. `d` = the day-rate notice, once
-  per session key. The slot is written and read back BEFORE the phone message; a missing or
-  refusing helper gives silence on the phone (the persistent notice may still show). The restore
+  per session key. The shared step RE-READS the slot, so two alerts in one run cannot both go out. The slot is
+  written and read back BEFORE the phone message. A missing or refusing helper gives no phone
+  message but ONE persistent notice (fixed id) with the alert text that names the broken helper;
+  the join and Power Up memories do the same. The `o` key is the night date plus `n` (inside
+  23:30-05:30) or `d`: time decides, never the dispatch, so one by day and one by night. The restore
   retries stay on every tick. `iog_ev_block_skip` holds only `ok:`/`skip:`; an old `alert:` value
   is ignored. A missing key in any Octopus event item never raises (`default(none)`). With the
   event entity unavailable it restores once `iog_ev_restore_at` (the session end)
   has passed.
-- **`iog_power_up_notify`** sends at most ONE phone message per session DATE and kind.
-  `input_text.iog_power_up_last_code` = `ev:<date>,tk:<date>`, the latest local date announced
-  for free sessions and for token slots, so a token date cannot silence a free session; only a
-  strictly later date is announced; a part that is not a date (the old `c:` list, empty) counts as none. One text covers the whole day (date as
-  dd-mm-yy plus the times). A session counts when it is in `events` (future, no token
+- **`iog_power_up_notify`** sends one phone message per run for free sessions (every new start epoch, in start order while the 255-character list fits) and one per date for token slots.
+  Free sessions are remembered by start epoch in `input_text.iog_power_up_ev_told` (`e:<epoch>`
+  tokens); one phone message per run covers all sessions not told yet, so a session on the same
+  or an earlier date than one already told is still told. Token slots are remembered by date in
+  `input_text.iog_power_up_tk_told` (`t:<date>`): one message per date, and an earlier new date is
+  allowed. The old `input_text.iog_power_up_last_code` (`c:` list, `ev:<date>,tk:<date>`) is read
+  only: a date there covers sessions on that date or earlier. **List rule (all memories):** a list
+  holds only entries still in the future or pending; an entry is dropped only when its session has
+  started or it was told joined. A live entry is NEVER dropped to make room: if the new value does
+  not fit in 100 characters, no phone message goes out and the logbook says the list is full. So a
+  full list gives silence, never a repeat. A session counts when it is in `events` (future, no token
   needed: the owner opts in through the Octopus email, then turns on `iog_power_up_joined`)
   or in `available_events` (a slot the owner BUYS with tokens) with availability not FULL,
   a numeric `token_cost` and a known numeric token balance (`sensor.octopus_energy_<octopus_account>_octoplus_weekend_happy_hours`, not the points balance)
@@ -132,9 +141,8 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   change the entity id). It matches existing helpers on id only. After the creates it
   reads get_states and exits non-zero, naming each helper entity that is missing.
   `iog_reserve_soc` has min 4.
-- The package now needs 20 helpers (new: `input_text.iog_alert_told`).
-- No capped list of codes remains. Phone messages are bound by a rising number (Power Down
-  id) or a rising date (Power Up), so a repeat is impossible by design.
+- The package now needs 22 helpers (new: `input_text.iog_alert_told`, `iog_power_up_ev_told`, `iog_power_up_tk_told`). `scripts/ha_push_automations.py` checks that every `iog_` helper the YAML names exists in HA before it posts; a missing one is named and nothing is pushed.
+- Memories are capped lists (100 characters; 255 for the two Power Up helpers). Messages are bound by a rising number or by list membership; a list that is full goes silent and logs to the logbook, so it never repeats and never drops a live entry. The cost: a session that does not fit is not told by phone.
 - The token balance is `octoplus_weekend_happy_hours` (live 0; `octoplus_points` is the
   points balance, live 1672, and is never used as tokens). The integration plans to remove
   this sensor in March 2027; after that the balance is unknown and token slots give silence.

@@ -74,6 +74,7 @@ def _env(monkeypatch, tmp_path):
     f = tmp_path / ".env"
     f.write_text("HA_BASE_URL=http://ha:8123/\nHA_TOKEN=tok-secret\n")
     monkeypatch.setattr(mod, "ENV", f)
+    monkeypatch.setattr(mod, "fetch_entity_ids", lambda b, t: set(mod.required_helpers()))
 
 
 def test_push_posts_each_then_reloads_and_hides_token(monkeypatch, tmp_path, capsys):
@@ -122,3 +123,53 @@ def test_duplicate_id_exits_2_before_any_call(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(mod, "post", lambda *a: pytest.fail("network used"))
     monkeypatch.setattr(mod, "ENV", tmp_path / "none.env")
     assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 2
+
+
+def run_main(monkeypatch, have):
+    posts = []
+    monkeypatch.setattr(mod, "read_env", lambda path: {"HA_BASE_URL": "http://ha", "HA_TOKEN": "t"})
+    monkeypatch.setattr(mod, "fetch_entity_ids", lambda base, token: set(have))
+    monkeypatch.setattr(mod, "post", lambda base, token, path, body: posts.append(path) or 200)
+    rc = mod.main(["--octopus-device", DEV, "--octopus-account", ACC])
+    return rc, posts
+
+
+def test_required_helpers_come_from_the_yaml_files():
+    names = mod.required_helpers()
+    assert "input_text.iog_alert_told" in names and "input_text.iog_power_up_ev_told" in names
+    assert all(not n.endswith("_") for n in names)
+    assert names == sorted(set(names))
+
+
+def test_missing_helper_posts_nothing_names_it_and_exits_non_zero(monkeypatch, capsys):
+    have = set(mod.required_helpers()) - {"input_text.iog_alert_told"}
+    rc, posts = run_main(monkeypatch, have)
+    err = capsys.readouterr().err
+    assert rc == 1 and posts == []
+    assert "input_text.iog_alert_told" in err and "ha_inverter_card.py" in err
+
+
+def test_all_helpers_present_pushes_every_automation_and_reloads(monkeypatch):
+    rc, posts = run_main(monkeypatch, mod.required_helpers())
+    assert rc == 0 and len(posts) == len(IDS) + 1 and posts[-1].endswith("/automation/reload")
+
+
+def test_unreadable_states_pushes_nothing(monkeypatch):
+    def boom(base, token):
+        raise OSError("down")
+
+    posts = []
+    monkeypatch.setattr(mod, "read_env", lambda path: {"HA_BASE_URL": "http://ha", "HA_TOKEN": "t"})
+    monkeypatch.setattr(mod, "fetch_entity_ids", boom)
+    monkeypatch.setattr(mod, "post", lambda *a: posts.append(a) or 200)
+    assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 1 and posts == []
+
+
+def test_a_yaml_comment_cannot_add_a_required_helper(tmp_path):
+    f = tmp_path / "a.yaml"
+    f.write_text(
+        "# input_boolean.iog_off_* is a comment\n"
+        "- id: x\n  actions:\n    - entity_id: input_boolean.iog_real  # input_text.iog_ghost\n",
+        encoding="utf-8",
+    )
+    assert mod.required_helpers([f]) == ["input_boolean.iog_real"]

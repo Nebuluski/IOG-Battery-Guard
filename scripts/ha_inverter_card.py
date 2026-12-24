@@ -46,6 +46,8 @@ SS_HELPERS = {
         "iog_power_up_last_code",
         "iog_ev_block_skip",
         "iog_alert_told",
+        "iog_power_up_ev_told",
+        "iog_power_up_tk_told",
     ),
     "input_datetime": (
         "iog_hold_until",
