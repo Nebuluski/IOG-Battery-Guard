@@ -163,3 +163,13 @@ def test_unreadable_states_pushes_nothing(monkeypatch):
     monkeypatch.setattr(mod, "fetch_entity_ids", boom)
     monkeypatch.setattr(mod, "post", lambda *a: posts.append(a) or 200)
     assert mod.main(["--octopus-device", DEV, "--octopus-account", ACC]) == 1 and posts == []
+
+
+def test_a_yaml_comment_cannot_add_a_required_helper(tmp_path):
+    f = tmp_path / "a.yaml"
+    f.write_text(
+        "# input_boolean.iog_off_* is a comment\n"
+        "- id: x\n  actions:\n    - entity_id: input_boolean.iog_real  # input_text.iog_ghost\n",
+        encoding="utf-8",
+    )
+    assert mod.required_helpers([f]) == ["input_boolean.iog_real"]

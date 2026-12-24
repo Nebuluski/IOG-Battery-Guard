@@ -124,6 +124,7 @@ class Fake:
             is_number=is_number,
             as_timestamp=ha_as_timestamp,
             now=lambda: self.now,
+            timedelta=datetime.timedelta,
         )
         return env
 
@@ -1469,7 +1470,9 @@ PAST_PUBLIC = [  # 23 past public sessions: string codes "1".."24", no token_cos
 
 def tokens_sim(autos, tokens, avail=None, events=None, memory=""):
     sim = pu_sim(
-        autos, events=PAST_PUBLIC if events is None else events, available=avail or slots()
+        autos,
+        events=PAST_PUBLIC if events is None else events,
+        available=slots() if avail is None else avail,
     )
     sim.s[TOKENS] = tokens
     sim.s["input_text.iog_power_up_last_code"] = memory
@@ -1857,8 +1860,8 @@ def test_f1_old_live_formats_cause_no_repeat_and_no_error(autos):
 
 
 def test_f1_a_full_free_list_gives_silence_not_a_repeat(autos):
-    full = ",".join(f"e:{int(NOW.timestamp()) + 86400 * 30 + i}" for i in range(7))
-    assert len(full) <= 100
+    full = ",".join(f"e:{int(NOW.timestamp()) + 86400 * 30 + i}" for i in range(19))
+    assert len(full) <= 255
     sim = tokens_sim(autos, "0", avail=[], events=[ev_item("2026-12-28", 17)])
     sim.s[EV_TOLD] = full
     assert run_ticks(sim, PUN, n=300, step=5) == []
@@ -2030,3 +2033,88 @@ def test_no_real_account_or_device_value_in_the_repo_files():
         text = p.read_text(encoding="utf-8")
         assert "<octopus_account>" in text and not re.search(r"octopus_energy_a_[0-9a-f]{8}", text)
         assert not re.search(r"octopus_energy_00000000", text)
+
+
+# ---- last review fixes ---------------------------------------------------------------------
+
+
+def free_events(n, day="2026-12-28", first_hour=0):
+    return [ev_item(day, first_hour + i, f"S{i}") for i in range(n)]
+
+
+def tag_epochs(sim):
+    return sim.s[EV_TOLD].count("e:")
+
+
+def test_8_free_sessions_at_once_give_one_message_with_all_8_times(autos):
+    sim = tokens_sim(autos, "0", avail=[], events=free_events(8, first_hour=8))
+    sent = run_ticks(sim, PUN, n=300, step=5)
+    assert msgs(sent) == 1 and tag_epochs(sim) == 8
+    (text,) = pu_texts(sim)
+    for h in range(8, 16):
+        assert f"{h:02d}:00-{h + 1:02d}:00" in text
+
+
+def test_8_token_slots_plus_8_free_sessions_give_two_messages(autos):
+    sim = tokens_sim(autos, "2", events=free_events(8, first_hour=8))
+    sent = run_ticks(sim, PUN, n=300, step=5)
+    assert msgs(sent) == 2 and tag_epochs(sim) == 8
+    assert sim.s["input_text.iog_power_up_tk_told"] == "t:2026-12-25"
+
+
+def test_6_free_sessions_then_2_more_give_one_message_each_time(autos):
+    evs = free_events(8, first_hour=8)
+    sim = tokens_sim(autos, "0", avail=[], events=evs[:6])
+    assert msgs(run_ticks(sim, PUN, n=20, step=5)) == 1
+    sim.fake.a[PU]["events"] = evs
+    assert msgs(run_ticks(sim, PUN, n=20, step=5, first=100)) == 1
+    assert "14:00-15:00" in pu_texts(sim)[-1] and "08:00-09:00" not in pu_texts(sim)[-1]
+    assert tag_epochs(sim) == 8
+    assert run_ticks(sim, PUN, n=300, step=5, first=200) == []
+
+
+def test_duplicate_start_times_are_listed_and_stored_once(autos):
+    evs = free_events(2, first_hour=8)
+    sim = tokens_sim(autos, "0", avail=[], events=[evs[0], dict(evs[0], code="DUP"), evs[1]])
+    assert msgs(run_ticks(sim, PUN, n=20, step=5)) == 1
+    assert tag_epochs(sim) == 2 and pu_texts(sim)[-1].count("08:00-09:00") == 1
+
+
+def test_30_free_sessions_at_once_announce_those_that_fit_then_stay_silent(autos):
+    evs = [ev_item("2026-12-28", 0, "A")] + [
+        {"code": str(i), "start": at(60 * (24 + i)), "end": at(60 * (25 + i))} for i in range(29)
+    ]
+    sim = tokens_sim(autos, "0", avail=[], events=evs)
+    sent = run_ticks(sim, PUN, n=300, step=1)  # 5 h: no listed session has started yet
+    assert msgs(sent) == 1
+    told = sim.s[EV_TOLD]
+    assert 0 < tag_epochs(sim) < 30 and len(told) <= 255
+    # the earliest sessions were taken, in start order, and each is listed once
+    epochs = sorted(int(x[2:]) for x in told.split(","))
+    assert epochs == sorted(epochs) and len(set(epochs)) == len(epochs)
+    assert any(n == "logbook.log" and "list is full" in d["message"] for n, d in sim.log)
+
+
+def test_ev_and_tk_helpers_hold_255_characters():
+    conf = yaml.safe_load((ROOT / "ha" / "helpers" / "input_text_saving_sessions.yaml").read_text())
+    assert conf["iog_power_up_ev_told"]["max"] == 255 and conf["iog_power_up_tk_told"]["max"] == 255
+    assert conf["iog_power_down_last_code"]["max"] == 100
+
+
+def test_night_date_key_uses_local_time_across_both_clock_changes(autos):
+    zi = pytest.importorskip("zoneinfo")
+    try:
+        london = zi.ZoneInfo("Europe/London")
+    except zi.ZoneInfoNotFoundError:
+        pytest.skip("no tz database")
+
+    def key(y, m, d, hh, mm):
+        now = datetime.datetime(y, m, d, hh, mm, tzinfo=london)
+        return ev_branch(autos, now=now, mode="Stopped", joined=[])[1]["od"]
+
+    # autumn change 25-10-26 (02:00 BST -> 01:00 GMT): one night key across it
+    assert key(2026, 10, 24, 23, 45) == key(2026, 10, 25, 3, 0) == "2026-10-24n"
+    assert key(2026, 10, 25, 6, 0) == "2026-10-25d"
+    # spring change 28-03-27 (01:00 GMT -> 02:00 BST)
+    assert key(2027, 3, 27, 23, 45) == key(2027, 3, 28, 2, 30) == "2027-03-27n"
+    assert key(2027, 3, 28, 14, 0) == "2027-03-28d"

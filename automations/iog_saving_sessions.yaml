@@ -11,9 +11,10 @@
 #                             (retried until read back), then NOTHING is written.
 #   iog_power_down_ev_block   during a joined Power Down session it sets the
 #                             Zappi to Stopped, then puts the saved mode back.
-#   iog_power_up_notify       tells the owner about Power Up sessions (ONE phone message
-#                             per session DATE, memory = the latest date announced; token
-#                             slots only when the token balance covers them) and keeps
+#   iog_power_up_notify       tells the owner about Power Up sessions (free sessions: one
+#                             message per run for every new start epoch; token slots: one
+#                             message per date, only when the token balance covers them;
+#                             capped memory lists that go SILENT when full) and keeps
 #                             input_boolean.iog_power_up_joined to ONE session: it
 #                             stores that session's end once (iog_power_up_until) and
 #                             switches off after it. A 24 h deadline
@@ -40,8 +41,9 @@
     Join every offered Octopus Power Down session that starts in the future.
     Keeps retrying quietly until the session starts. Phone messages use the
     numeric session id, which only rises: the memory holds the highest id told
-    for "joined" and for "failed" ("joined:<id>,failed:<id>"), so a message can
-    never repeat. A non-numeric id is joined but never announced.
+    for "joined" and for "failed" plus a capped list of pending failed ids
+    ("joined:<id>,failed:<id>,p:<id>..."). A full list goes silent (logbook only),
+    never a repeat. A non-numeric id is joined but never announced.
   mode: single
   max_exceeded: silent
 
@@ -464,7 +466,7 @@
         # the phone message; a missing or refusing helper gives silence on the phone.
         # Orphan key = night date + 'n' inside 23:30-05:30, else + 'd'. TIME decides, never the
         # dispatch state, so a flapping dispatch cannot alternate it: one by day, one by night.
-        od: "{{ ((now_ts - 19800) | timestamp_custom('%Y-%m-%d')) ~ ('n' if night else 'd') }}"
+        od: "{{ ((now() - timedelta(hours=5, minutes=30)).strftime('%Y-%m-%d')) ~ ('n' if night else 'd') }}"
         # A missing helper must not stop the run: guard the state object.
         flag_age: >-
           {%- set o = states.input_boolean.iog_zappi_stopped -%}
@@ -876,11 +878,12 @@
           {%- endfor -%}
           {{ ns.c }}
         # ev: EVERY future free session whose start epoch is not in the list (and not covered by
-        # a legacy date), sorted. One message per run covers them all.
+        # a legacy date), sorted, duplicate starts removed. The block below takes them in start
+        # order WHILE THE NEW LIST FITS (255 characters); one message covers those taken.
         pick_ev: >-
-          {%- set ns = namespace(r=[]) -%}
-          {%- for x in cand -%}{%- if x['k'] == 'ev' and (x['st'] | int) not in ev_told and x['d'] > legacy[0] -%}{%- set ns.r = ns.r + [x] -%}{%- endif -%}{%- endfor -%}
-          {{ ns.r | sort(attribute='st') | list }}
+          {%- set ns = namespace(r=[], seen=[]) -%}
+          {%- for x in cand | sort(attribute='st') -%}{%- if x['k'] == 'ev' and (x['st'] | int) not in ev_told and (x['st'] | int) not in ns.seen and x['d'] > legacy[0] -%}{%- set ns.r = ns.r + [x] -%}{%- set ns.seen = ns.seen + [x['st'] | int] -%}{%- endif -%}{%- endfor -%}
+          {{ ns.r }}
         # tk: the EARLIEST token date not in the list (an earlier new date is allowed): a dict or none.
         pick_tk: >-
           {%- set ns = namespace(day='') -%}
@@ -913,22 +916,28 @@
                and not is_state('input_boolean.iog_off_power_up', 'on') }}
       then:
         - variables:
-            new_mem: >-
-              {%- set ns = namespace(l=[]) -%}
-              {%- for e in ev_told -%}{%- if e > now_ts -%}{%- set ns.l = ns.l + ['e:' ~ e] -%}{%- endif -%}{%- endfor -%}
-              {%- for x in pick_ev -%}{%- set ns.l = ns.l + ['e:' ~ (x['st'] | int)] -%}{%- endfor -%}
-              {{ ns.l | join(',') }}
-            notify_id: "iog_power_up_ev_{{ pick_ev[0]['st'] | int }}"
+            # Keep every live entry (never dropped to make room), then add sessions in start
+            # order only while the whole list still fits in 255 characters.
+            ev_plan: >-
+              {%- set ns = namespace(s='', take=[], full=false) -%}
+              {%- for e in ev_told -%}{%- if e > now_ts -%}{%- set ns.s = ns.s ~ (',' if ns.s else '') ~ 'e:' ~ e -%}{%- endif -%}{%- endfor -%}
+              {%- for x in pick_ev -%}
+              {%- set cand_s = ns.s ~ (',' if ns.s else '') ~ 'e:' ~ (x['st'] | int) -%}
+              {%- if not ns.full and cand_s | length <= 255 -%}{%- set ns.s = cand_s -%}{%- set ns.take = ns.take + [x] -%}{%- else -%}{%- set ns.full = true -%}{%- endif -%}
+              {%- endfor -%}
+              {{ {'mem': ns.s, 'take': ns.take} }}
+            new_mem: "{{ ev_plan['mem'] }}"
+            notify_id: "iog_power_up_ev_{{ ev_plan['take'][0]['st'] | int if ev_plan['take'] | length > 0 else 0 }}"
             notify_title: "Power Up session"
             notify_message: >-
               {%- set ns = namespace(l=[]) -%}
-              {%- for x in pick_ev -%}{%- set ns.l = ns.l + [(x['d'][8:10] ~ '-' ~ x['d'][5:7] ~ '-' ~ x['d'][2:4]) ~ ' ' ~ (x['st'] | timestamp_custom('%H:%M')) ~ '-' ~ (x['en'] | timestamp_custom('%H:%M'))] -%}{%- endfor -%}
+              {%- for x in ev_plan['take'] -%}{%- set ns.l = ns.l + [(x['d'][8:10] ~ '-' ~ x['d'][5:7] ~ '-' ~ x['d'][2:4]) ~ ' ' ~ (x['st'] | timestamp_custom('%H:%M')) ~ '-' ~ (x['en'] | timestamp_custom('%H:%M'))] -%}{%- endfor -%}
               Power Up session: {{ ns.l | join(', ') }}.
               Opt in through the Octopus email, then turn on "Power Up joined" in Home Assistant.
               The house then charges the battery from the grid during the session.
         - if:
             - condition: template
-              value_template: "{{ new_mem | length <= 100 }}"
+              value_template: "{{ ev_plan['take'] | length > 0 }}"
           then:
             - action: input_text.set_value
               continue_on_error: true
@@ -972,7 +981,7 @@
               The battery does NOT charge by itself for a token slot: use Force charge on the Inverter controls card.
         - if:
             - condition: template
-              value_template: "{{ new_mem | length <= 100 }}"
+              value_template: "{{ new_mem | length <= 255 }}"
           then:
             - action: input_text.set_value
               continue_on_error: true

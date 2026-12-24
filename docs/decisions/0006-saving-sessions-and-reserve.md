@@ -81,7 +81,7 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   is ignored. A missing key in any Octopus event item never raises (`default(none)`). With the
   event entity unavailable it restores once `iog_ev_restore_at` (the session end)
   has passed.
-- **`iog_power_up_notify`** sends at most ONE phone message per session DATE and kind.
+- **`iog_power_up_notify`** sends one phone message per run for free sessions (every new start epoch, in start order while the 255-character list fits) and one per date for token slots.
   Free sessions are remembered by start epoch in `input_text.iog_power_up_ev_told` (`e:<epoch>`
   tokens); one phone message per run covers all sessions not told yet, so a session on the same
   or an earlier date than one already told is still told. Token slots are remembered by date in
@@ -142,8 +142,7 @@ Priority: owner override > car guard > Power Down > Power Up > smart-slot charge
   reads get_states and exits non-zero, naming each helper entity that is missing.
   `iog_reserve_soc` has min 4.
 - The package now needs 22 helpers (new: `input_text.iog_alert_told`, `iog_power_up_ev_told`, `iog_power_up_tk_told`). `scripts/ha_push_automations.py` checks that every `iog_` helper the YAML names exists in HA before it posts; a missing one is named and nothing is pushed.
-- No capped list of codes remains. Phone messages are bound by a rising number (Power Down
-  id) or a rising date (Power Up), so a repeat is impossible by design.
+- Memories are capped lists (100 characters; 255 for the two Power Up helpers). Messages are bound by a rising number or by list membership; a list that is full goes silent and logs to the logbook, so it never repeats and never drops a live entry. The cost: a session that does not fit is not told by phone.
 - The token balance is `octoplus_weekend_happy_hours` (live 0; `octoplus_points` is the
   points balance, live 1672, and is never used as tokens). The integration plans to remove
   this sensor in March 2027; after that the balance is unknown and token slots give silence.

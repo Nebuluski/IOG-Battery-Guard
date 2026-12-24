@@ -82,8 +82,22 @@ def required_helpers(paths=None):
     """Every iog_ helper entity id named in the automation files (derived, never hard-coded)."""
     found = set()
     for p in paths or SRCS:
-        found |= set(HELPER_RE.findall(p.read_text(encoding="utf-8")))
+        # Parsed YAML, not raw text: a comment can never add a name.
+        for s in _strings(yaml.safe_load(p.read_text(encoding="utf-8"))):
+            found |= set(HELPER_RE.findall(s))
     return sorted(found)
+
+
+def _strings(node):
+    if isinstance(node, str):
+        yield node
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            yield from _strings(k)
+            yield from _strings(v)
+    elif isinstance(node, list):
+        for v in node:
+            yield from _strings(v)
 
 
 def fetch_entity_ids(base, token):
