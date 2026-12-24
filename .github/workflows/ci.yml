@@ -539,6 +539,15 @@ jobs:
           f=scripts/agentsmd.py
           [ -f "$f" ] || f=Scripts/agentsmd.py
           python3 "$f" --check
+      # Tests must not open a Windows Terminal tab (card GEN-184, core v37).
+      # Keep this in lockstep with preflight.py's mirror of it.
+      - name: Tests open no terminal tab (GEN-184)
+        shell: bash
+        run: |
+          f=scripts/tabguard.py
+          [ -f "$f" ] || f=Scripts/tabguard.py
+          if [ ! -f "$f" ]; then echo "no scripts/tabguard.py: skipped."; exit 0; fi
+          python3 "$f"
       - name: Require "#<id>" or this repo's "CODE-<n>" in every commit message
         shell: bash
         run: |

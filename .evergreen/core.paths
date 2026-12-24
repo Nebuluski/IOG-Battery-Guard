@@ -11,3 +11,4 @@ docs/decisions/TEMPLATE.md
 pyproject.toml
 scripts/agentsmd.py
 scripts/docfacts.py
+scripts/tabguard.py
