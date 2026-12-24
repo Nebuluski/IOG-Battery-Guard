@@ -32,7 +32,7 @@ Decision: [ADR 0006](docs/decisions/0006-saving-sessions-and-reserve.md).
 | `iog_power_down_join` | Joins offered Power Down sessions. Phone messages once per event: memory `joined:<id>,failed:<id>,p:<id>` (highest ids told, plus the one failed id still pending, so a late join is told as joined). Never on a timer. |
 | `iog_reserve_manager` | The only writer of the inverter reserve: base, or a hold before a joined session. `iog_off_power_down` alone keeps the base; `iog_off_all` releases a running hold to the base, then writes nothing. |
 | `iog_power_down_ev_block` | Stops the Zappi in a joined session only if the car really charges (over 200 W) or a dispatch is on; restores the saved mode after, then warns if the car charges at the day rate. Stopped must read back (marker) before a hand change counts; a failed stop is sent again; a lost flag with the Zappi still Stopped at a cheap rate gives one alert. Every Zappi phone message is once per event (never on a timer), told through `iog_alert_told` (`s:`, `n:`, `o:`, `d:` slots). |
-| `iog_power_up_notify` | At most ONE message per session date and kind (memory `ev:<date>,tk:<date>`). Token slots count only when the token balance covers them, and the text says the battery does not charge by itself for them. `iog_power_up_joined` covers ONE session: its end is stored once in `iog_power_up_until`; the switch goes off after it. A 24 h deadline (`iog_power_up_deadline`) covers "on, no session known". |
+| `iog_power_up_notify` | At most ONE message per session date and kind (free sessions by start epoch in `iog_power_up_ev_told`, token dates in `iog_power_up_tk_told`; a full list gives silence). Token slots count only when the token balance covers them, and the text says the battery does not charge by itself for them. `iog_power_up_joined` covers ONE session: its end is stored once in `iog_power_up_until`; the switch goes off after it. A 24 h deadline (`iog_power_up_deadline`) covers "on, no session known". |
 
 ### Helpers (made by `scripts/ha_inverter_card.py`, YAML in `ha/helpers/`)
 HA makes the entity id from the NAME in the create call. The script creates each helper with the id as its name
@@ -47,7 +47,7 @@ default fails, the script exits non-zero and prints the helper to set by hand.
   `iog_reserve_soc` (default 10, min 4), `iog_session_load_kw` (default 1.8) (input_number);
   `iog_power_down_last_code`, `iog_power_up_last_code`, `iog_ev_block_skip`, `iog_alert_told` (input_text);
   `iog_hold_until`, `iog_ev_restore_at`, `iog_power_up_until`, `iog_power_up_deadline` (input_datetime);
-  `iog_zappi_saved_mode` (input_select). That is 20 helpers in all; `scripts/ha_inverter_card.py` creates the missing ones.
+  `iog_zappi_saved_mode` (input_select). That is 22 helpers in all (new input_text: `iog_alert_told`, `iog_power_up_ev_told`, `iog_power_up_tk_told`); `ha_push_automations.py` refuses to push if one is missing; `scripts/ha_inverter_card.py` creates the missing ones.
 
 ### Ids to replace
 - `<octopus_device>`: the device id in `binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching`.
