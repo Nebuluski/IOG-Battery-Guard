@@ -173,3 +173,11 @@ def test_a_yaml_comment_cannot_add_a_required_helper(tmp_path):
         encoding="utf-8",
     )
     assert mod.required_helpers([f]) == ["input_boolean.iog_real"]
+
+
+def test_missing_night_target_helper_refuses_the_push(monkeypatch, capsys):
+    have = set(mod.required_helpers()) - {"input_number.iog_night_target"}
+    assert len(have) == len(mod.required_helpers()) - 1
+    rc, posts = run_main(monkeypatch, have)
+    assert rc == 1 and posts == []
+    assert "input_number.iog_night_target" in capsys.readouterr().err

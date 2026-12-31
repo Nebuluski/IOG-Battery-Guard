@@ -94,7 +94,8 @@ cards:
         name: Start
       - entity: time.givtcp_sd2145g043_charge_end_time_slot_1
         name: End
-      - entity: number.givtcp_sd2145g043_target_soc
+      # IOG-31: the automations write this setting to the inverter.
+      - entity: input_number.iog_night_target
         name: Charge to (%)
   - type: entities
     title: Timed discharge

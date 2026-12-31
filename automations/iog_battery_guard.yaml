@@ -32,6 +32,10 @@
 #   input_boolean.iog_off_guard / iog_off_all (on = off) hand the guard off: the
 #   running pause is cancelled once, on the toggle.
 #
+# IOG-33, ADR 0008: no pause is armed while the battery is at its floor (SOC at most
+#   1 point over the lower of the inverter and base reserves): a paused, empty,
+#   idle inverter may not wake to charge. Any unknown value still pauses.
+#
 # ENTITY IDS (live, from Home Assistant)
 #   Octopus dispatch: the IOG device's binary_sensor. Its id holds the Octopus
 #   device id; replace <octopus_device> with yours (Developer Tools -> States,
@@ -112,6 +116,14 @@
         unknown_after_pause: >-
           {{ trigger is defined and trigger.id == 'pause_ended'
              and not need_pause and not known_clear }}
+        # IOG-33: at the floor (+1 margin). The LOWER reserve, so a raised session reserve
+        # never disarms the guard. Any unknown value = false (pause as before).
+        battery_empty: >-
+          {%- set soc = states('sensor.givtcp_sd2145g043_soc') -%}
+          {%- set live = states('number.givtcp_sd2145g043_battery_power_reserve') -%}
+          {%- set base = states('input_number.iog_reserve_soc') -%}
+          {{ is_number(soc) and is_number(live) and is_number(base)
+             and soc | float <= ([live | float, base | float] | min) + 1 }}
     # IOG-30: override switch. The toggle cancels our pause once; then hands off.
     - if:
         - condition: template
@@ -134,7 +146,7 @@
         # pause ended) and no pause is running now.
         - conditions:
             - condition: template
-              value_template: "{{ (need_pause or unknown_after_pause) and pause_state in ['Normal', 'Cancel'] }}"
+              value_template: "{{ (need_pause or unknown_after_pause) and not battery_empty and pause_state in ['Normal', 'Cancel'] }}"
           sequence:
             - action: select.select_option
               target:
@@ -233,7 +245,8 @@
   variables:
     night_start: "23:30:00"
     night_end: "05:30:00"
-    night_target: 92
+    # IOG-31: the owner's setting; 92 when the helper is missing or unusable.
+    night_target: &iog_night_target "{% set v = states('input_number.iog_night_target') %}{{ v | int if is_number(v) and 20 <= v | float <= 100 else 92 }}"
 
   triggers:
     - trigger: state
@@ -523,6 +536,9 @@
                   # pass then re-reads slot 1 BEFORE it may re-arm.
                   - delay: "00:00:45"
         # IOG-26: our loop ended (a force may just have ended): put the night slot back.
+        # IOG-31: the run can be hours old, so read the target again.
+        - variables:
+            night_target: *iog_night_target
         - delay: "00:00:45"
         - *iog_restore_night
     # STOP: dispatch ended or the cheap window started; cancel only our own force.
@@ -552,6 +568,9 @@
             entity_id: input_boolean.iog_offwindow_owned
         # IOG-26: OUR force just ended: wait 45 s, then put the night slot back.
         # This runs only when we owned a force, not on every 5-minute pass.
+        # IOG-31: the run can be hours old, so read the target again.
+        - variables:
+            night_target: *iog_night_target
         - delay: "00:00:45"
         - *iog_restore_night
     # The owner stop is forgotten only when the dispatch sensor reads "off" AND no
@@ -592,13 +611,15 @@
     Before the 23:30 cheap window: put charge slot 1, the charge schedule switch
     and target SOC back to the night setup if they are wrong, and notify. At 23:30
     store the SOC for the morning check.
-  mode: single
+  # queued: no run is cut short (check, alert, snapshot); a newer target change waits its turn.
+  mode: queued
+  max: 5
   max_exceeded: silent
 
   variables:
     night_start: "23:30:00"
     night_end: "05:30:00"
-    night_target: 92
+    night_target: *iog_night_target
 
   triggers:
     - trigger: time
@@ -613,6 +634,13 @@
     - trigger: time
       at: "23:30:00"
       id: snapshot
+    # IOG-31: the owner changed the night target (10 s: let the +/- buttons settle).
+    - trigger: state
+      entity_id: input_number.iog_night_target
+      not_from: [unknown, unavailable]
+      not_to: [unknown, unavailable]
+      for: "00:00:10"
+      id: target
 
   # IOG-30: only iog_off_all (on = off) switches this off.
   conditions:
@@ -636,7 +664,7 @@
         # CHECK: force NOT running, every value known, and something is wrong.
         - conditions:
             - condition: trigger
-              id: [check, check_start]
+              id: [check, check_start, target]
             - condition: template
               value_template: >-
                 {{ states('select.givtcp_sd2145g043_force_charge') in ['Normal', 'Cancel']
@@ -654,6 +682,12 @@
                   slot {{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') }}-{{ states('time.givtcp_sd2145g043_charge_end_time_slot_1') }},
                   schedule {{ states('switch.givtcp_sd2145g043_enable_charge_schedule') }},
                   target {{ states('number.givtcp_sd2145g043_target_soc') }}
+                # IOG-31: only the target differs because the owner just changed it.
+                own_change: >-
+                  {{ trigger.id == 'target'
+                     and states('time.givtcp_sd2145g043_charge_start_time_slot_1') == night_start
+                     and states('time.givtcp_sd2145g043_charge_end_time_slot_1') == night_end
+                     and states('switch.givtcp_sd2145g043_enable_charge_schedule') == 'on' }}
             - if:
                 - condition: template
                   value_template: "{{ states('time.givtcp_sd2145g043_charge_start_time_slot_1') != night_start }}"
@@ -708,7 +742,8 @@
                      or states('switch.givtcp_sd2145g043_enable_charge_schedule') != 'on'
                      or states('number.givtcp_sd2145g043_target_soc') | float(0) != night_target | float(0) }}
                 when: >-
-                  {{ 'after HA restart' if trigger.id == 'check_start' else 'before ' ~ night_start }}
+                  {{ 'after HA restart' if trigger.id == 'check_start'
+                     else 'after a target change' if trigger.id == 'target' else 'before ' ~ night_start }}
                 notify_id: iog_night_watchdog
                 notify_title: >-
                   {{ 'IOG night charge: watchdog could NOT fix it' if still_wrong else 'IOG night charge fixed' }}
@@ -719,6 +754,9 @@
                   Check the battery settings now.
                   {%- else %}The watchdog fixed the night charge setup {{ when }}. It was: {{ was }}.
                   Now: slot {{ night_start }}-{{ night_end }}, schedule on, target {{ night_target }}%.{% endif %}
+            # IOG-31: no alert for the owner's own change, unless the write failed.
+            - condition: template
+              value_template: "{{ still_wrong or not own_change }}"
             - &iog_notify_all
               sequence:
                 - action: persistent_notification.create
@@ -767,9 +805,10 @@
         soc_now: "{{ soc_now_raw | float(0) }}"
         soc_start: "{{ soc_start_raw | float(0) }}"
         gain: "{{ soc_now - soc_start }}"
+        target: *iog_night_target
     - if:
         - condition: template
-          value_template: "{{ known and soc_now < 80 and gain < 20 }}"
+          value_template: "{{ known and soc_now < [80, target - 2] | min and gain < 20 }}"
       then:
         - variables:
             notify_id: iog_night_not_charged

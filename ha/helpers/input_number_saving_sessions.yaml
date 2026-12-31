@@ -10,6 +10,16 @@ iog_reserve_soc:
   unit_of_measurement: "%"
   mode: box
   x_default: 10
+iog_night_target:
+  name: IOG night charge target (%)
+  icon: mdi:battery-charging-high
+  # 19 = "not set" (HA starts an unset number at its min); the readers then use 92.
+  min: 19
+  max: 100
+  step: 1
+  unit_of_measurement: "%"
+  mode: box
+  x_default: 92
 iog_session_load_kw:
   name: IOG session house load (kW)
   icon: mdi:home-lightning-bolt-outline
