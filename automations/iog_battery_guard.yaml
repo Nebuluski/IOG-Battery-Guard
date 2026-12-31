@@ -32,6 +32,10 @@
 #   input_boolean.iog_off_guard / iog_off_all (on = off) hand the guard off: the
 #   running pause is cancelled once, on the toggle.
 #
+# IOG-33, ADR 0008: no pause is armed while the battery is at its floor (SOC at or
+#   under the lower of the inverter reserve and the base reserve): a paused, empty,
+#   idle inverter may not wake to charge. Any unknown value still pauses.
+#
 # ENTITY IDS (live, from Home Assistant)
 #   Octopus dispatch: the IOG device's binary_sensor. Its id holds the Octopus
 #   device id; replace <octopus_device> with yours (Developer Tools -> States,
@@ -112,6 +116,14 @@
         unknown_after_pause: >-
           {{ trigger is defined and trigger.id == 'pause_ended'
              and not need_pause and not known_clear }}
+        # IOG-33: at the floor. The LOWER reserve, so a raised session reserve
+        # never disarms the guard. Any unknown value = false (pause as before).
+        battery_empty: >-
+          {%- set soc = states('sensor.givtcp_sd2145g043_soc') -%}
+          {%- set live = states('number.givtcp_sd2145g043_battery_power_reserve') -%}
+          {%- set base = states('input_number.iog_reserve_soc') -%}
+          {{ is_number(soc) and is_number(live) and is_number(base)
+             and soc | float <= [live | float, base | float] | min }}
     # IOG-30: override switch. The toggle cancels our pause once; then hands off.
     - if:
         - condition: template
@@ -134,7 +146,7 @@
         # pause ended) and no pause is running now.
         - conditions:
             - condition: template
-              value_template: "{{ (need_pause or unknown_after_pause) and pause_state in ['Normal', 'Cancel'] }}"
+              value_template: "{{ (need_pause or unknown_after_pause) and not battery_empty and pause_state in ['Normal', 'Cancel'] }}"
           sequence:
             - action: select.select_option
               target:

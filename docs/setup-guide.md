@@ -35,6 +35,8 @@ until GivTCP is reinstalled and you've found your three entity IDs.
   stop the battery *charging*. It never changes mode, reserve, slots, rates or
   force charge.
 - It re-checks after an HA reboot and every 5 minutes.
+- It starts no pause while the battery is at its reserve floor
+  ([ADR 0008](decisions/0008-no-pause-on-empty-battery.md)).
 - **Fail-safe:** a sensor that is *unavailable* never starts a pause and never
   ends one. If a pause runs out while a sensor is unavailable, it re-arms.
 

@@ -530,7 +530,9 @@ def test_guard_toggle_cancels_the_pause_once_then_stops(autos):
 
 def test_guard_still_never_touches_force_or_reserve(autos):
     blob = json.dumps(autos["iog_battery_guard"])
-    assert "force_charge" not in blob and RES not in blob
+    assert "force_charge" not in blob
+    # IOG-33: the guard reads the reserve but never writes it
+    assert "number.set_value" not in blob and f'"entity_id": "{RES}"' not in blob
 
 
 # ---- off-window reasons --------------------------------------------------------------------
@@ -2123,3 +2125,51 @@ def test_night_date_key_uses_local_time_across_both_clock_changes(autos):
     # spring change 28-03-27 (01:00 GMT -> 02:00 BST)
     assert key(2027, 3, 27, 23, 45) == key(2027, 3, 28, 2, 30) == "2027-03-27n"
     assert key(2027, 3, 28, 14, 0) == "2027-03-28d"
+
+
+# ---- IOG-33: no pause on an empty battery -----------------------------------------------
+
+
+def floor_run(autos, soc="4", live="4", base="4", pause="Normal", dispatch="on", trig=None):
+    """Render the guard's variables and its three branch conditions: (arm, fail, release)."""
+    states = {
+        DISPATCH: dispatch,
+        ZPOW: "0",
+        SOC: soc,
+        RES: live,
+        "input_number.iog_reserve_soc": base,
+        "select.givtcp_sd2145g043_temp_pause_discharge": pause,
+    }
+    fake = Fake(states, {})
+    g = autos["iog_battery_guard"]
+    ctx = {"trigger": types.SimpleNamespace(id=trig)} if trig else {}
+    v = fake.variables(vars_of(g), ctx)
+    return [fake.truth(c["conditions"][0]["value_template"], v) for c in g["actions"][3]["choose"]]
+
+
+@pytest.mark.parametrize(
+    "kw,arm",
+    [
+        ({"soc": "3"}, False),
+        ({"soc": "4"}, False),
+        ({"soc": "5"}, True),
+        ({"soc": "unknown"}, True),
+        ({"soc": "unavailable"}, True),
+        ({"live": "unknown"}, True),
+        ({"base": "unknown"}, True),
+        ({"soc": "40", "live": "50"}, True),  # raised session reserve: the base counts
+        ({"soc": "4", "live": "50"}, False),
+    ],
+)
+def test_guard_does_not_arm_at_the_floor(autos, kw, arm):
+    assert floor_run(autos, **kw)[0] is arm
+
+
+def test_guard_pause_ended_at_the_floor_is_not_re_armed(autos):
+    assert floor_run(autos, trig="pause_ended")[0] is False
+    assert floor_run(autos, dispatch="unknown", trig="pause_ended")[0] is False
+    assert floor_run(autos, soc="5", dispatch="unknown", trig="pause_ended")[0] is True
+
+
+def test_guard_still_releases_at_the_floor(autos):
+    assert floor_run(autos, dispatch="off", pause="Running") == [False, False, True]
