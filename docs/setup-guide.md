@@ -242,6 +242,7 @@ standard library and changes nothing in Home Assistant.
 - **When:** `--check night` at 23:25 (before the 23:30 slot). `--check morning` at 05:50 (after 05:30). The 23:30 look-up uses Europe/London time, not the host zone.
 - **night:** the charge slot is 23:30 to 05:30, the schedule is on, and the target matches `input_number.iog_night_target` (92 if it is absent).
 - **morning:** the battery gained 20 points or more since 23:30, or is at 80 or more (or the night target minus 2, if that is lower). The 23:30 level comes from HA history. The helper `input_number.iog_night_start_soc` is a cross-check only.
+- **Heartbeat:** after a pass (not `--dry-run`) it sends one GET to `IOG_BATTERY_ALARM_KUMA_PUSH_URL`; if that is unset it exits 2, if the GET fails it exits 1. This repo holds the script and Homelab-Services ships it unchanged.
 - **On a fault:** it sends a message with `notify-owner.ps1` and exits 1. It exits 2 when it cannot read HA.
 - **Env:** `IOG_HA_TOKEN` (required), `IOG_HA_URL` (default `https://hass.lab.webber-family.org.uk`), `IOG_NOTIFY_SCRIPT` (default `/opt/svc-jobs01/shared/notify-owner.ps1`).
 - `--dry-run` prints the message and does not send it.
