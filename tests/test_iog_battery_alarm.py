@@ -367,3 +367,33 @@ def test_incomplete_read_exit_code(ha, notify, monkeypatch):
 
     monkeypatch.setattr(mod.urllib.request, "urlopen", boom)
     assert mod.run("night") == 2
+
+
+@pytest.mark.parametrize(
+    "helper,target,want",
+    [
+        (None, "92", 0),  # helper not made yet
+        (None, "80", 1),
+        ("80.0", "80", 0),
+        ("80", "92", 1),
+        ("unknown", "92", 0),
+        ("unavailable", "92", 0),
+        ("abc", "92", 0),
+        ("nan", "92", 0),
+        ("10", "92", 0),  # out of range
+        ("101", "92", 0),
+    ],
+)
+def test_night_target_comes_from_the_helper(ha, notify, helper, target, want):
+    if helper is not None:
+        ha.states[mod.E_NIGHT_TARGET] = helper
+    ha.states[mod.E_TARGET] = target
+    assert mod.run("night") == want
+
+
+def test_morning_low_target_is_not_a_fault(ha, notify):
+    ha.states[mod.E_NIGHT_TARGET] = "60"
+    ha.history, ha.states[mod.E_SOC] = "50", "60"
+    assert mod.run("morning") == 0
+    ha.states[mod.E_SOC] = "55"
+    assert mod.run("morning") == 1

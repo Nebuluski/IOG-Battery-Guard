@@ -30,6 +30,8 @@ E_ENABLE = f"switch.{PFX}enable_charge_schedule"
 E_TARGET = f"number.{PFX}target_soc"
 E_SOC = f"sensor.{PFX}soc"
 E_SNAP = "input_number.iog_night_start_soc"
+E_NIGHT_TARGET = "input_number.iog_night_target"
+DEFAULT_TARGET = 92
 EXPECTED = (E_START, E_END, E_ENABLE, E_TARGET, E_SOC)
 BAD = {"unknown", "unavailable", "none", ""}
 HTTP_TIMEOUT = 10
@@ -77,6 +79,12 @@ def _time_is(value: str, want: str) -> bool:
     return value in (want, want[:5])
 
 
+def night_target(states: dict) -> int:
+    """The owner's night target; 92 when the helper is absent, not a number or out of range."""
+    v = _num(_val(states, E_NIGHT_TARGET))
+    return int(v) if v is not None and 20 <= v <= 100 else DEFAULT_TARGET
+
+
 def check_night(states: dict) -> list[str]:
     """Return a list of problems (empty = OK)."""
     problems = []
@@ -84,13 +92,13 @@ def check_night(states: dict) -> list[str]:
         v = _val(states, eid)
         if v.lower() in BAD or v == "missing" or not _time_is(v, want):
             problems.append(f"{eid} is '{v}' (want {want})")
-    for eid, want in ((E_ENABLE, "on"), (E_TARGET, "92")):
+    for eid, want in ((E_ENABLE, "on"), (E_TARGET, str(night_target(states)))):
         v = _val(states, eid)
         ok = v.lower() not in BAD and v != "missing"
         if ok and eid == E_TARGET:
             try:
-                ok = float(v) == float(want)
-            except ValueError:
+                ok = int(float(v)) == int(want)
+            except (ValueError, OverflowError):
                 ok = False
         elif ok:
             ok = v == want
@@ -164,21 +172,23 @@ def check_morning(
     else:
         info += f"; cross-check ok ({E_SNAP}={snap_val:g})"
     problems: list[str] = []
-    if soc < 80 and gain < 20:
+    want = min(80, night_target(states) - 2)  # a low night target is not a fault
+    if soc < want and gain < 20:
         problems.append(
             f"battery is {soc:g}% now, was {start:g}% at 23:30 (gain {gain:g}); "
-            "want 80% or more, or a gain of 20 or more"
+            f"want {want}% or more, or a gain of 20 or more"
         )
     return problems, info
 
 
-def build_body(subject: str, problems: list[str], check: str) -> str:
+def build_body(subject: str, problems: list[str], check: str, target: int | None = None) -> str:
+    aim = "your night target" if target is None else f"target {target}%"
     lines = [subject, "", "What the alarm found:"]
     lines += [f"- {p}" for p in problems]
     lines += [
         "",
         "What Home Assistant does by itself: its watchdog automation tries to set the "
-        "night charge slot (23:30 to 05:30, target 92%) again. This alarm only reads "
+        f"night charge slot (23:30 to 05:30, {aim}) again. This alarm only reads "
         "and tells you. It changes nothing.",
         "",
         f"Check that ran: {check}",
@@ -235,6 +245,7 @@ def run(check: str, dry_run: bool = False, now: datetime | None = None) -> int:
         return 2
     try:
         states = get_states(base, token)
+        target = night_target(states)
         if check == "night":
             problems, info = check_night(states), ""
             subject = SUBJ_NIGHT
@@ -248,14 +259,14 @@ def run(check: str, dry_run: bool = False, now: datetime | None = None) -> int:
         return 2
     if not problems:
         if check == "night":
-            print("OK night slot 23:30-05:30 enabled, target 92")
+            print(f"OK night slot 23:30-05:30 enabled, target {target}")
         else:
             print(f"OK morning {info}")
         return 0
     if info:
         problems.append(info)
     print(f"FAULT {check}: " + "; ".join(problems), file=sys.stderr)
-    notify(subject, build_body(subject, problems, check), dry_run)
+    notify(subject, build_body(subject, problems, check, target), dry_run)
     return 1
 
 

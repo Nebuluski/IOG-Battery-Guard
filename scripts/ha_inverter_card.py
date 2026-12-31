@@ -40,7 +40,7 @@ SS_HELPERS = {
         "iog_zappi_stopped",
         "iog_power_up_joined",
     ),
-    "input_number": ("iog_reserve_soc", "iog_session_load_kw"),
+    "input_number": ("iog_reserve_soc", "iog_session_load_kw", "iog_night_target"),
     "input_text": (
         "iog_power_down_last_code",
         "iog_power_up_last_code",

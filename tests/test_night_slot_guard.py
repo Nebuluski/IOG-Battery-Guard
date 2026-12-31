@@ -59,7 +59,7 @@ def ev(tpl, states, extra=None):
             return False
 
     env.globals.update(states=lambda e: states.get(e, "unknown"), is_number=is_number)
-    return env.from_string(tpl).render(**NIGHT, **(extra or {}))
+    return env.from_string(tpl).render(**{**NIGHT, **(extra or {})})
 
 
 def ok(tpl, states, extra=None):
@@ -95,7 +95,9 @@ NOT_ACTIONABLE = [
 
 def test_night_values_are_named_once(autos):
     off = autos["iog_offwindow_charge"]
-    assert off["variables"] == NIGHT
+    named = dict(off["variables"])
+    assert ev(named.pop("night_target"), {}) == 92
+    assert named == {k: v for k, v in NIGHT.items() if k != "night_target"}
 
 
 def restore_step(off):
@@ -173,8 +175,8 @@ def test_watchdog_triggers(autos):
     assert {"trigger": "time", "at": "23:20:00", "id": "check"} in trig
     assert {"trigger": "homeassistant", "event": "start", "id": "check_start"} in trig
     assert {"trigger": "time", "at": "23:30:00", "id": "snapshot"} in trig
-    assert w["variables"] == NIGHT
-    assert w["mode"] == "single"
+    assert w["variables"] == autos["iog_offwindow_charge"]["variables"]
+    assert w["mode"] == "restart"
 
 
 @pytest.mark.parametrize(
@@ -371,4 +373,71 @@ def test_watchdog_message_matches_trigger(autos, trig, has, hasnt):
 
 def test_watchdog_check_branch_takes_both_check_ids(autos):
     cond = check_branch(autos)["conditions"][0]
-    assert cond == {"condition": "trigger", "id": ["check", "check_start"]}
+    assert cond == {"condition": "trigger", "id": ["check", "check_start", "target"]}
+
+
+# ---- IOG-31: the night target setting ----------------------------------------------------
+
+NT = "input_number.iog_night_target"
+
+
+@pytest.mark.parametrize(
+    "value,want",
+    [
+        ("80", 80),
+        ("80.0", 80),
+        ("20", 20),
+        ("100", 100),
+        ("19", 92),
+        ("101", 92),
+        ("unknown", 92),
+        ("unavailable", 92),
+        ("abc", 92),
+        (None, 92),
+    ],
+)
+def test_night_target_template(autos, value, want):
+    tpl = autos["iog_night_charge_watchdog"]["variables"]["night_target"]
+    assert ev(tpl, {} if value is None else {NT: value}) == want
+
+
+def test_target_change_reaches_the_watchdog(autos):
+    w = autos["iog_night_charge_watchdog"]
+    trig = next(t for t in w["triggers"] if t.get("id") == "target")
+    assert trig["entity_id"] == NT
+    assert "target" in check_branch(autos)["conditions"][0]["id"]
+    gate = check_branch(autos)["conditions"][1]["value_template"]
+    assert ok(gate, GOOD, {"night_target": 80})
+    assert not ok(gate, with_(FC="30", TARGET="100"), {"night_target": 80})  # force runs
+
+
+@pytest.mark.parametrize(
+    "trig,states,failed,notify",
+    [
+        ("target", GOOD, False, False),
+        ("target", GOOD, True, True),
+        ("target", with_(START="00:00:00"), False, True),
+        ("check", GOOD, False, True),
+    ],
+)
+def test_no_alert_for_the_owners_own_change(autos, trig, states, failed, notify):
+    seq = check_branch(autos)["sequence"]
+    own = ev(seq[0]["variables"]["own_change"], states, {"trigger": {"id": trig}})
+    cond = seq[-2]["value_template"]
+    assert ok(cond, states, {"own_change": own, "still_wrong": failed}) is notify
+
+
+def test_restore_reads_the_target_again_after_a_force(autos):
+    off = autos["iog_offwindow_charge"]
+    for then in (off["actions"][0]["then"], off["actions"][1]["then"]):
+        assert then[-3]["variables"]["night_target"] == off["variables"]["night_target"]
+
+
+@pytest.mark.parametrize("target,now,want", [("60", "58", False), ("60", "57", True)])
+def test_morning_check_with_a_low_target(autos, target, now, want):
+    m = autos["iog_night_charge_morning_check"]
+    states = {SOC: now, HELPER: "50", NT: target}
+    extra = {}
+    for name, tpl in m["actions"][0]["variables"].items():
+        extra[name] = ev(tpl, states, extra)
+    assert ok(m["actions"][1]["if"][0]["value_template"], states, extra) is want

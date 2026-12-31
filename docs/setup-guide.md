@@ -49,15 +49,18 @@ until GivTCP is reinstalled and you've found your three entity IDs.
 - Press **Force stop** during the dispatch and it leaves the force alone until
   the next dispatch.
 - It never touches the discharge pause. The guard above still wins.
-- The battery stops at its charge target (92 %) or when full. That is correct.
+- The battery stops at its charge target or when full. That is correct.
 - Decision: [ADR 0002](decisions/0002-force-charge-during-daytime-dispatch.md).
 
 ### Night slot restore and watchdog (IOG-26)
 - After every force ends, the off-window automation puts charge slot 1 back to
-  23:30-05:30 and target SOC to 92. It starts no new force until slot 1 is right.
+  23:30-05:30 and target SOC to your night target. It starts no new force until slot 1 is right.
 - **IOG night charge watchdog** (23:00, 23:20, HA start): if slot 1, the charge
   schedule or the target is wrong, it fixes them and sends a "fixed" alert.
   At 23:30 it stores the SOC in `input_number.iog_night_start_soc`.
+- **Night target:** set **Charge to (%)** on the Inverter controls card
+  (`input_number.iog_night_target`, 20-100, default 92). The watchdog writes it to the
+  inverter after about 10 s. See [ADR 0007](decisions/0007-night-target-setting.md).
 - **IOG night charge morning check** (05:45): SOC under 80 % and a gain under 20
   points gives a "did not charge last night" alert.
 - Alerts: a persistent notification and the phones and iPads in HA. No e-mail.
@@ -235,8 +238,8 @@ standard library and changes nothing in Home Assistant.
 
 - **Who runs it:** Homelab-Services, on `svc-jobs01`, as two systemd timers (`OnCalendar`, `Europe/London`).
 - **When:** `--check night` at 23:25 (before the 23:30 slot). `--check morning` at 05:50 (after 05:30). The 23:30 look-up uses Europe/London time, not the host zone.
-- **night:** the charge slot is 23:30 to 05:30, the schedule is on, and the target is 92.
-- **morning:** the battery gained 20 points or more since 23:30, or is at 80 or more. The 23:30 level comes from HA history. The helper `input_number.iog_night_start_soc` is a cross-check only.
+- **night:** the charge slot is 23:30 to 05:30, the schedule is on, and the target matches `input_number.iog_night_target` (92 if it is absent).
+- **morning:** the battery gained 20 points or more since 23:30, or is at 80 or more (or the night target minus 2, if that is lower). The 23:30 level comes from HA history. The helper `input_number.iog_night_start_soc` is a cross-check only.
 - **On a fault:** it sends a message with `notify-owner.ps1` and exits 1. It exits 2 when it cannot read HA.
 - **Env:** `IOG_HA_TOKEN` (required), `IOG_HA_URL` (default `https://hass.lab.webber-family.org.uk`), `IOG_NOTIFY_SCRIPT` (default `/opt/svc-jobs01/shared/notify-owner.ps1`).
 - `--dry-run` prints the message and does not send it.

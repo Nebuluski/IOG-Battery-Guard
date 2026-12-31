@@ -10,6 +10,15 @@ iog_reserve_soc:
   unit_of_measurement: "%"
   mode: box
   x_default: 10
+iog_night_target:
+  name: IOG night charge target (%)
+  icon: mdi:battery-charging-high
+  min: 20
+  max: 100
+  step: 1
+  unit_of_measurement: "%"
+  mode: box
+  x_default: 92
 iog_session_load_kw:
   name: IOG session house load (kW)
   icon: mdi:home-lightning-bolt-outline

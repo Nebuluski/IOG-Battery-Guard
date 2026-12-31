@@ -44,10 +44,10 @@ default fails, the script exits non-zero and prints the helper to set by hand.
 - Switches ("on" = feature OFF): `iog_off_all`, `iog_off_guard`, `iog_off_smart_charge`,
   `iog_off_power_down`, `iog_off_auto_join`, `iog_off_ev_block`, `iog_off_power_up`.
 - State: `iog_zappi_stopped`, `iog_power_up_joined` (input_boolean);
-  `iog_reserve_soc` (default 10, min 4), `iog_session_load_kw` (default 1.8) (input_number);
+  `iog_reserve_soc` (default 10, min 4), `iog_session_load_kw` (default 1.8), `iog_night_target` (default 92, 20-100) (input_number);
   `iog_power_down_last_code`, `iog_power_up_last_code`, `iog_ev_block_skip`, `iog_alert_told` (input_text);
   `iog_hold_until`, `iog_ev_restore_at`, `iog_power_up_until`, `iog_power_up_deadline` (input_datetime);
-  `iog_zappi_saved_mode` (input_select). That is 22 helpers in all (new input_text: `iog_alert_told`, `iog_power_up_ev_told`, `iog_power_up_tk_told`); `ha_push_automations.py` refuses to push if one is missing; `scripts/ha_inverter_card.py` creates the missing ones.
+  `iog_zappi_saved_mode` (input_select). That is 23 helpers in all (new input_text: `iog_alert_told`, `iog_power_up_ev_told`, `iog_power_up_tk_told`); `ha_push_automations.py` refuses to push if one is missing; `scripts/ha_inverter_card.py` creates the missing ones.
 
 ### Ids to replace
 - `<octopus_device>`: the device id in `binary_sensor.octopus_energy_<octopus_device>_intelligent_dispatching`.

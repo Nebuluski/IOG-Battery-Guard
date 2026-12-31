@@ -227,7 +227,7 @@ def test_create_name_slugs_to_the_id_for_every_helper():
     ha = RecHa()
     assert mod.create_ss_helpers(ha) is True
     creates = [m for m in ha.sent if m["type"].endswith("/create")]
-    assert len(creates) == len(ALL_HELPERS) == 22
+    assert len(creates) == len(ALL_HELPERS) == 23
     assert sorted(f"{m['type'].split('/')[0]}.{mod.slug(m['name'])}" for m in creates) == sorted(
         ALL_HELPERS
     )
@@ -257,7 +257,7 @@ def test_no_create_or_update_payload_contains_initial_or_the_default_key():
     ha = RecHa()
     assert mod.create_ss_helpers(ha) is True
     sent = [m for m in ha.sent if m["type"].endswith(("/create", "/update"))]
-    assert len(sent) == 44
+    assert len(sent) == 46
     assert not [m for m in sent if "initial" in m or mod.DEFAULT_KEY in m]
 
 
@@ -288,7 +288,7 @@ def test_defaults_set_by_one_service_call_per_type_after_create():
     ha = RecHa()
     assert mod.create_ss_helpers(ha) is True
     calls = [m for m in ha.sent if m["type"] == "call_service"]
-    assert len(calls) == 22
+    assert len(calls) == 23
     by = {(m["domain"], m["service_data"]["entity_id"]): m for m in calls}
     res = by[("input_number", "input_number.iog_reserve_soc")]
     assert (res["service"], res["service_data"]["value"]) == ("set_value", 10)
@@ -313,7 +313,7 @@ def test_failed_default_exits_nonzero_and_names_the_helper(capsys):
     out = capsys.readouterr().out
     assert "FIX: set input_number.iog_reserve_soc to 10" in out
     assert "FIX: set input_number.iog_session_load_kw to 1.8" in out
-    assert out.count("DEFAULT FAILED") == 2
+    assert out.count("DEFAULT FAILED") == 3
 
 
 def test_failed_create_is_reported_and_no_default_is_set():
@@ -369,3 +369,24 @@ def test_dashboard_holds_reserve_helper_and_account_substituted():
     entities = [c.get("entity") for c in card["cards"]]
     assert "input_number.iog_reserve_soc" in entities
     assert "number.givtcp_sd2145g043_battery_power_reserve" not in entities
+
+
+def test_night_target_helper_default_range_and_no_initial():
+    h = mod.load_yaml("helpers/input_number_saving_sessions.yaml")["iog_night_target"]
+    assert (h["min"], h["max"], h["step"], h["x_default"]) == (20, 100, 1, 92)
+    assert "initial" not in h
+    ha = RecHa()
+    assert mod.create_ss_helpers(ha) is True
+    call = next(
+        m
+        for m in ha.sent
+        if m["type"] == "call_service"
+        and m["service_data"]["entity_id"] == "input_number.iog_night_target"
+    )
+    assert call["service_data"]["value"] == 92
+
+
+def test_card_sets_the_night_target_helper_not_the_inverter():
+    card = str(mod.load_yaml("dashboard/inverter-controls.yaml", ACC))
+    assert "input_number.iog_night_target" in card
+    assert "number.givtcp_sd2145g043_target_soc" not in card

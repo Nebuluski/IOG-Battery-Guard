@@ -1708,7 +1708,12 @@ def test_every_notifying_automation_in_both_files_has_a_cap(autos):
 def test_clock_notifiers_have_no_tick_trigger(autos):
     for aid, kind in CAPS.items():
         if kind == "clock":
-            kinds = {tr["trigger"] for tr in autos[aid]["triggers"]}
+            # IOG-31: a change of the night target by the owner is an event, not a tick.
+            kinds = {
+                tr["trigger"]
+                for tr in autos[aid]["triggers"]
+                if tr.get("entity_id") != "input_number.iog_night_target"
+            }
             assert kinds <= {"time", "homeassistant"}, aid
 
 
