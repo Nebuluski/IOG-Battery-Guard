@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """IOG battery alarm: runs on svc-jobs01 and tells the owner when HA's night charge is wrong.
 
-Python 3 stdlib only. Env: IOG_HA_TOKEN (required), IOG_HA_URL, IOG_NOTIFY_SCRIPT, IOG_NOTIFY_SHELL (default pwsh).
-Exit codes: 0 = OK, 1 = fault found, 2 = config or read error.
+Python 3 stdlib only. Env: IOG_HA_TOKEN and IOG_BATTERY_ALARM_KUMA_PUSH_URL (both required), IOG_HA_URL, IOG_NOTIFY_SCRIPT, IOG_NOTIFY_SHELL (default pwsh).
+Exit codes: 0 = OK and Kuma beat sent, 1 = fault found or beat failed, 2 = config or read error.
+A beat is sent only after a passing check, so a fault sends none and the monitor goes Down.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ DEFAULT_TARGET = 92
 EXPECTED = (E_START, E_END, E_ENABLE, E_TARGET, E_SOC)
 BAD = {"unknown", "unavailable", "none", ""}
 HTTP_TIMEOUT = 10
+BEAT_VAR = "IOG_BATTERY_ALARM_KUMA_PUSH_URL"
 
 SUBJ_NIGHT = "IOG battery: night charge slot WRONG"
 SUBJ_MORNING = "IOG battery: did NOT charge last night"
@@ -235,6 +237,22 @@ def notify(subject: str, body: str, dry_run: bool) -> bool:
             pass
 
 
+def send_beat() -> int:
+    """GET the Kuma push URL after a passing check. 0 = sent, 2 = URL unset, 1 = push failed."""
+    url = os.environ.get(BEAT_VAR, "").strip()
+    if not url.startswith(("http://", "https://")):
+        print(f"ERROR: {BEAT_VAR} is unset or not an http(s) URL (value withheld)", file=sys.stderr)
+        return 2
+    try:
+        with urllib.request.urlopen(url, timeout=15) as resp:  # noqa: S310
+            resp.read()
+    except Exception as exc:  # noqa: BLE001 -- any push failure must fail the unit
+        print(f"ERROR: Kuma beat failed ({type(exc).__name__}); value withheld", file=sys.stderr)
+        return 1
+    print("heartbeat sent")
+    return 0
+
+
 def run(check: str, dry_run: bool = False, now: datetime | None = None) -> int:
     token = os.environ.get("IOG_HA_TOKEN", "").strip()
     base = os.environ.get("IOG_HA_URL", "").strip() or DEFAULT_URL
@@ -262,7 +280,7 @@ def run(check: str, dry_run: bool = False, now: datetime | None = None) -> int:
             print(f"OK night slot 23:30-05:30 enabled, target {target}")
         else:
             print(f"OK morning {info}")
-        return 0
+        return 0 if dry_run else send_beat()
     if info:
         problems.append(info)
     print(f"FAULT {check}: " + "; ".join(problems), file=sys.stderr)

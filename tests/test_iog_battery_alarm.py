@@ -15,6 +15,7 @@ mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
 
 TOKEN = "test-token-xyz"
+BEAT_ID = "test-beat-abc"
 
 
 def good_states():
@@ -37,6 +38,8 @@ class Fake:
         self.raw = None
         self.raw_history = None
         self.auth = []
+        self.beats = []
+        self.beat_status = 200
 
 
 @pytest.fixture
@@ -48,6 +51,11 @@ def ha(monkeypatch):
             pass
 
         def do_GET(self):
+            if self.path.startswith("/api/push/"):
+                fake.beats.append(self.path)
+                self.send_response(fake.beat_status)
+                self.end_headers()
+                return
             fake.auth.append(self.headers.get("Authorization"))
             if fake.delay:
                 time.sleep(fake.delay)
@@ -82,6 +90,7 @@ def ha(monkeypatch):
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     monkeypatch.setenv("IOG_HA_URL", f"http://127.0.0.1:{srv.server_port}")
     monkeypatch.setenv("IOG_HA_TOKEN", TOKEN)
+    monkeypatch.setenv(mod.BEAT_VAR, f"http://127.0.0.1:{srv.server_port}/api/push/{BEAT_ID}")
     yield fake
     srv.shutdown()
     srv.server_close()
@@ -398,3 +407,57 @@ def test_morning_low_target_is_not_a_fault(ha, notify):
     assert mod.run("morning") == 0
     ha.states[mod.E_SOC] = "55"
     assert mod.run("morning") == 1
+
+
+@pytest.mark.parametrize("check", ["night", "morning"])
+def test_pass_sends_one_beat_each_run(ha, notify, capsys, check):
+    assert mod.run(check) == 0
+    assert len(ha.beats) == 1
+    assert mod.run(check) == 0
+    assert len(ha.beats) == 2
+    cap = capsys.readouterr()
+    assert "heartbeat sent" in cap.out
+    assert BEAT_ID not in cap.out + cap.err
+
+
+def test_fault_sends_no_beat(ha, notify):
+    ha.states[mod.E_ENABLE] = "off"
+    assert mod.run("night") == 1
+    assert ha.beats == []
+
+
+def test_read_error_sends_no_beat(ha, notify):
+    ha.states = {}
+    assert mod.run("night") == 2
+    assert ha.beats == []
+
+
+def test_dry_run_sends_no_beat(ha, notify):
+    assert mod.run("night", dry_run=True) == 0
+    assert ha.beats == []
+
+
+@pytest.mark.parametrize("value", [None, "", "  ", "test-beat-abc"])
+def test_unset_beat_url_skips_and_exits_2(ha, notify, monkeypatch, capsys, value):
+    if value is None:
+        monkeypatch.delenv(mod.BEAT_VAR)
+    else:
+        monkeypatch.setenv(mod.BEAT_VAR, value)
+    assert mod.run("night") == 2
+    assert ha.beats == []
+    cap = capsys.readouterr()
+    assert mod.BEAT_VAR in cap.err
+    assert "heartbeat sent" not in cap.out
+    assert BEAT_ID not in cap.out + cap.err
+
+
+def test_failed_beat_exits_1_without_url(ha, notify, capsys):
+    ha.beat_status = 500
+    assert mod.run("night") == 1
+    assert len(ha.beats) == 1
+    cap = capsys.readouterr()
+    assert "Kuma beat failed (HTTPError)" in cap.err
+    assert "heartbeat sent" not in cap.out
+    assert BEAT_ID not in cap.out + cap.err
+    assert "127.0.0.1" not in cap.out + cap.err
+    assert not notify.exists()
