@@ -35,7 +35,7 @@ until GivTCP is reinstalled and you've found your three entity IDs.
   stop the battery *charging*. It never changes mode, reserve, slots, rates or
   force charge.
 - It re-checks after an HA reboot and every 5 minutes.
-- It starts no pause while the battery is at its reserve floor
+- It starts no pause while the battery is at its reserve floor, or 1 % above it
   ([ADR 0008](decisions/0008-no-pause-on-empty-battery.md)).
 - **Fail-safe:** a sensor that is *unavailable* never starts a pause and never
   ends one. If a pause runs out while a sensor is unavailable, it re-arms.
@@ -61,7 +61,7 @@ until GivTCP is reinstalled and you've found your three entity IDs.
   schedule or the target is wrong, it fixes them and sends a "fixed" alert.
   At 23:30 it stores the SOC in `input_number.iog_night_start_soc`.
 - **Night target:** set **Charge to (%)** on the Inverter controls card
-  (`input_number.iog_night_target`, 20-100, default 92). The watchdog writes it to the
+  (`input_number.iog_night_target`, 20-100, default 92; 19 means not set). The watchdog writes it to the
   inverter after about 10 s. See [ADR 0007](decisions/0007-night-target-setting.md).
 - **IOG night charge morning check** (05:45): SOC under 80 % and a gain under 20
   points gives a "did not charge last night" alert.

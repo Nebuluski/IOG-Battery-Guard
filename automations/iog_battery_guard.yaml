@@ -32,8 +32,8 @@
 #   input_boolean.iog_off_guard / iog_off_all (on = off) hand the guard off: the
 #   running pause is cancelled once, on the toggle.
 #
-# IOG-33, ADR 0008: no pause is armed while the battery is at its floor (SOC at or
-#   under the lower of the inverter reserve and the base reserve): a paused, empty,
+# IOG-33, ADR 0008: no pause is armed while the battery is at its floor (SOC at most
+#   1 point over the lower of the inverter and base reserves): a paused, empty,
 #   idle inverter may not wake to charge. Any unknown value still pauses.
 #
 # ENTITY IDS (live, from Home Assistant)
@@ -116,14 +116,14 @@
         unknown_after_pause: >-
           {{ trigger is defined and trigger.id == 'pause_ended'
              and not need_pause and not known_clear }}
-        # IOG-33: at the floor. The LOWER reserve, so a raised session reserve
+        # IOG-33: at the floor (+1 margin). The LOWER reserve, so a raised session reserve
         # never disarms the guard. Any unknown value = false (pause as before).
         battery_empty: >-
           {%- set soc = states('sensor.givtcp_sd2145g043_soc') -%}
           {%- set live = states('number.givtcp_sd2145g043_battery_power_reserve') -%}
           {%- set base = states('input_number.iog_reserve_soc') -%}
           {{ is_number(soc) and is_number(live) and is_number(base)
-             and soc | float <= [live | float, base | float] | min }}
+             and soc | float <= ([live | float, base | float] | min) + 1 }}
     # IOG-30: override switch. The toggle cancels our pause once; then hands off.
     - if:
         - condition: template
@@ -611,8 +611,10 @@
     Before the 23:30 cheap window: put charge slot 1, the charge schedule switch
     and target SOC back to the night setup if they are wrong, and notify. At 23:30
     store the SOC for the morning check.
-  # restart: a newer target change replaces a run that still waits for its read-back.
-  mode: restart
+  # queued: no run is cut short (check, alert, snapshot); a newer target change waits its turn.
+  mode: queued
+  max: 5
+  max_exceeded: silent
 
   variables:
     night_start: "23:30:00"

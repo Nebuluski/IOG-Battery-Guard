@@ -13,7 +13,8 @@ iog_reserve_soc:
 iog_night_target:
   name: IOG night charge target (%)
   icon: mdi:battery-charging-high
-  min: 20
+  # 19 = "not set" (HA starts an unset number at its min); the readers then use 92.
+  min: 19
   max: 100
   step: 1
   unit_of_measurement: "%"

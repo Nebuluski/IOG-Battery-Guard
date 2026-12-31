@@ -11,8 +11,8 @@ were 18 good nights with the pause off. The likely cause: the inverter does not
 wake up to charge. Card: IOG-33.
 
 ## Decision
-The guard does not arm or re-arm the pause when SOC is at or under the lower of
-the inverter reserve and `input_number.iog_reserve_soc`. All three values must be
+The guard does not arm or re-arm the pause when SOC is at most 1 point over the
+lower of the inverter reserve and `input_number.iog_reserve_soc`. All three values must be
 numbers; else it pauses as before. Release is unchanged.
 
 ## Alternatives considered

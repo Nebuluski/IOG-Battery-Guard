@@ -176,7 +176,7 @@ def test_watchdog_triggers(autos):
     assert {"trigger": "homeassistant", "event": "start", "id": "check_start"} in trig
     assert {"trigger": "time", "at": "23:30:00", "id": "snapshot"} in trig
     assert w["variables"] == autos["iog_offwindow_charge"]["variables"]
-    assert w["mode"] == "restart"
+    assert (w["mode"], w["max"], w["max_exceeded"]) == ("queued", 5, "silent")
 
 
 @pytest.mark.parametrize(
@@ -388,7 +388,7 @@ NT = "input_number.iog_night_target"
         ("80.0", 80),
         ("20", 20),
         ("100", 100),
-        ("19", 92),
+        ("19", 92),  # the helper min: not set
         ("101", 92),
         ("unknown", 92),
         ("unavailable", 92),

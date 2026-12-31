@@ -2152,7 +2152,8 @@ def floor_run(autos, soc="4", live="4", base="4", pause="Normal", dispatch="on",
     [
         ({"soc": "3"}, False),
         ({"soc": "4"}, False),
-        ({"soc": "5"}, True),
+        ({"soc": "5"}, False),  # floor + 1 margin
+        ({"soc": "6"}, True),
         ({"soc": "unknown"}, True),
         ({"soc": "unavailable"}, True),
         ({"live": "unknown"}, True),
@@ -2168,7 +2169,7 @@ def test_guard_does_not_arm_at_the_floor(autos, kw, arm):
 def test_guard_pause_ended_at_the_floor_is_not_re_armed(autos):
     assert floor_run(autos, trig="pause_ended")[0] is False
     assert floor_run(autos, dispatch="unknown", trig="pause_ended")[0] is False
-    assert floor_run(autos, soc="5", dispatch="unknown", trig="pause_ended")[0] is True
+    assert floor_run(autos, soc="6", dispatch="unknown", trig="pause_ended")[0] is True
 
 
 def test_guard_still_releases_at_the_floor(autos):

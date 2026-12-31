@@ -381,6 +381,7 @@ def test_incomplete_read_exit_code(ha, notify, monkeypatch):
         ("abc", "92", 0),
         ("nan", "92", 0),
         ("10", "92", 0),  # out of range
+        ("19", "92", 0),  # 19 = not set
         ("101", "92", 0),
     ],
 )

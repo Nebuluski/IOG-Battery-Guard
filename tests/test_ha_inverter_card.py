@@ -373,7 +373,7 @@ def test_dashboard_holds_reserve_helper_and_account_substituted():
 
 def test_night_target_helper_default_range_and_no_initial():
     h = mod.load_yaml("helpers/input_number_saving_sessions.yaml")["iog_night_target"]
-    assert (h["min"], h["max"], h["step"], h["x_default"]) == (20, 100, 1, 92)
+    assert (h["min"], h["max"], h["step"], h["x_default"]) == (19, 100, 1, 92)
     assert "initial" not in h
     ha = RecHa()
     assert mod.create_ss_helpers(ha) is True
